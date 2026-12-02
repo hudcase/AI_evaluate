@@ -135,3 +135,13 @@
 2026-11-08 11:27:41.104: [INFO] BookmarksLoadDropped droppedNodes=0
 2026-11-08 11:27:41.104: [INFO] BookmarksSnapshot Startup total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
 2026-11-08 11:28:44.557: [INFO] BookmarksSnapshot Shutdown total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-11-15 13:32:23.104: [INFO] CurrentProfilePath: D:\mycode_github\AI_evaluate\ui-profile\Default
+2026-11-15 13:32:23.104: [INFO] Profiles total count: 1
+2026-11-15 13:32:23.104: [INFO] Profile: name=个人 path=D:\mycode_github\AI_evaluate\ui-profile\Default lastActive=2026-11-15T13:32:23.064Z
+2026-11-15 13:32:23.104: [INFO] LastUsedProfileDir: D:\mycode_github\AI_evaluate\ui-profile\Default
+2026-11-15 13:32:23.104: [INFO] MostRecentlyActiveProfile: name=个人 path=D:\mycode_github\AI_evaluate\ui-profile\Default lastActive=2026-11-15T13:32:23.064Z
+2026-11-15 13:32:23.104: [INFO] OnDoneLoading sync enabled: 0
+2026-11-15 13:32:23.104: [INFO] BookmarkModelLoaded, ids_reassigned: 0
+2026-11-15 13:32:23.104: [INFO] BookmarksLoadDropped droppedNodes=0
+2026-11-15 13:32:23.104: [INFO] BookmarksSnapshot Startup total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1
+2026-11-15 13:32:37.631: [INFO] BookmarksSnapshot Shutdown total=0 bar=0 other=0 mobile=0 showBar=0 showBarNTP=1

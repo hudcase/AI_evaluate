@@ -985,3 +985,7 @@
   127.0.0.1 "POST /api/desktop/bye HTTP/1.1" 200 -
 2026-11-08 19:28:47 INFO  desktop | 窗口已关闭，退出
 2026-11-08 19:28:48 INFO  desktop | 已退出
+2026-11-15 21:32:22 INFO  desktop | 启动 pid=22196 frozen=False data=D:\mycode_github\AI_evaluate\data
+2026-11-15 21:32:22 INFO  desktop | 数据库 D:\mycode_github\AI_evaluate\data\eval.db
+2026-11-15 21:32:22 INFO  desktop | 后端 http://127.0.0.1:8000/  data=D:\mycode_github\AI_evaluate\data
+2026-11-15 21:32:22 INFO  desktop | 窗口形态 edge-app
