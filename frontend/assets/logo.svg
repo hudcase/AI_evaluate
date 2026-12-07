@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b7cfa"/>
+      <stop offset="1" stop-color="#7b49d6"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#g)"/>
+  <!-- 三个节点 + 连线：本体是"概念之间的关系图" -->
+  <g stroke="#ffffff" stroke-opacity="0.55" stroke-width="2.6">
+    <line x1="20" y1="22" x2="44" y2="22"/>
+    <line x1="20" y1="22" x2="32" y2="44"/>
+    <line x1="44" y1="22" x2="32" y2="44"/>
+  </g>
+  <circle cx="20" cy="22" r="6.4" fill="#ffffff"/>
+  <circle cx="44" cy="22" r="6.4" fill="#ffffff" fill-opacity="0.9"/>
+  <circle cx="32" cy="44" r="6.4" fill="#ffffff"/>
+  <circle cx="32" cy="30" r="3.1" fill="#ffffff" fill-opacity="0.65"/>
+</svg>

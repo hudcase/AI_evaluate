@@ -1,0 +1,362 @@
+{
+  "domain": "video",
+  "label": "视频域评价方案",
+  "scheme_version": "VID-2026.12",
+  "source": "《培训教学视频评价指标计算规范》(3).pdf；可行性批注《视频指标可行性.docx》",
+  "scoring_profile": "piecewise_ladder",
+  "groups": [
+    {
+      "code": "A",
+      "label": "教师教学行为",
+      "weight": 0.6154
+    },
+    {
+      "code": "B",
+      "label": "学生学习状态",
+      "weight": 0.3846
+    }
+  ],
+  "grade_lines": [
+    {
+      "min": 85,
+      "grade": "优秀"
+    },
+    {
+      "min": 70,
+      "grade": "良好"
+    },
+    {
+      "min": 60,
+      "grade": "合格"
+    },
+    {
+      "min": 0,
+      "grade": "待改进"
+    }
+  ],
+  "short_board_rules": [
+    {
+      "when": "B2.P95 > norm.P75",
+      "effect": "降一档",
+      "note": "不重复下调"
+    },
+    {
+      "when": "B1.Hmin < 0.30",
+      "effect": "降一档",
+      "note": "不重复下调"
+    }
+  ],
+  "indicators": [
+    {
+      "code": "A2",
+      "name": "体态开放度",
+      "group": "A",
+      "weight": 0.2692,
+      "type": "区间型",
+      "family": "composite",
+      "construct": "非言语即时性量表题 1/6/11/12（体态放松、体态紧张、坐立讲台后）",
+      "definition": "躯干朝向学生、双臂未交叉的净时长占比",
+      "parts": [
+        {
+          "var": "V",
+          "label": "开放净值 (Topen−Tneg)/Tteach",
+          "unit": "ratio",
+          "w": 1.0,
+          "scale": {
+            "type": "interval",
+            "L": 0.3,
+            "a": 0.6,
+            "b": 1.0,
+            "U": 1.0,
+            "band": 0.05
+          }
+        }
+      ],
+      "formula": "V=(Topen−Tneg)/Tteach∈[−1,1]；qneg=Tneg/Tteach；若 qneg>0.15，S=min(S,75)",
+      "formula_tex": "V=\\frac{T_{\\mathrm{open}}-T_{\\mathrm{neg}}}{T_{\\mathrm{teach}}}\\in[-1,\\,1],\\quad q_{\\mathrm{neg}}=\\frac{T_{\\mathrm{neg}}}{T_{\\mathrm{teach}}}",
+      "formula_tex_2": "q_{\\mathrm{neg}}>0.15\\Rightarrow S=\\min(S,\\,75)",
+      "caps": [
+        {
+          "var": "qneg",
+          "op": ">",
+          "value": 0.15,
+          "then": "S=min(S,75)",
+          "reason": "负向体态占比超限封顶"
+        }
+      ],
+      "gates": [
+        {
+          "code": "G-A2-1",
+          "when": "躯干被讲台遮挡 > 40%",
+          "effect": "block_score",
+          "reason": "遮挡属设备问题"
+        },
+        {
+          "code": "G-A2-2",
+          "when": "出画 > 20%",
+          "effect": "block_score",
+          "reason": "同上"
+        }
+      ],
+      "inputs": [
+        "pose.shoulder_elbow_wrist_hip",
+        "camera.intrinsics",
+        "calib.podium_plane"
+      ],
+      "params_basis": {
+        "V": "工程初值",
+        "qneg": "工程初值"
+      },
+      "impl": {
+        "state": "manual_assisted",
+        "adapter": "PoseEstimator / ManualEntry",
+        "reason": "体态开放度 V 本质是归一化判定：有姿态关键点与讲台平面标定时自动出，缺失时由复核人给 V；qneg 可由转写统计或人给。系统负责折分与 S≤75 的封顶。"
+      },
+      "annotation": "用户批注：空白（未反对），但依赖姿态模型。"
+    },
+    {
+      "code": "A5",
+      "name": "媒体与呈示",
+      "group": "A",
+      "weight": 0.3462,
+      "type": "区间型",
+      "family": "composite",
+      "construct": "PowerPoint 对课堂动力影响分析；国内「杜绝念课件」治理要求",
+      "definition": "课件是否替代了讲解，而非支持讲解",
+      "parts": [
+        {
+          "var": "D",
+          "label": "念读依赖度 Tread/Tteach",
+          "unit": "ratio",
+          "w": 0.75,
+          "scale": {
+            "type": "interval",
+            "L": 0,
+            "a": 0.1,
+            "b": 0.4,
+            "U": 0.7,
+            "band": 0.05
+          }
+        },
+        {
+          "var": "B",
+          "label": "板书与实物演示占比",
+          "unit": "ratio",
+          "w": 0.25,
+          "scale": {
+            "type": "monotonic",
+            "xstar": 0.1,
+            "xstar_by_type": {
+              "实操型": 0.3
+            },
+            "floor": 20
+          }
+        }
+      ],
+      "formula": "S = 0.75·S(D) + 0.25·S(B)；念读判据 sim(ASR,OCR)≥0.80 且朝屏≥0.70 且发声≥0.60",
+      "formula_tex": "S=0.75\\,S(D)+0.25\\,S(B)",
+      "formula_tex_2": "\\mathrm{sim}(x_{\\mathrm{ASR}},\\,x_{\\mathrm{OCR}})\\ge 0.80\\quad\\wedge\\ \\theta_{\\mathrm{screen}}\\ge 0.70\\quad\\wedge\\ \\rho_{\\mathrm{voice}}\\ge 0.60",
+      "gates": [
+        {
+          "code": "G-A5-1",
+          "when": "无课件（纯板书/纯演示）",
+          "effect": "reduce",
+          "reason": "D 记不适用，S=S(B) 并标注",
+          "drop_parts": [
+            "D"
+          ]
+        },
+        {
+          "code": "G-A5-2",
+          "when": "OCR 失败率 > 30%",
+          "effect": "reduce",
+          "reason": "同 G-A5-1",
+          "drop_parts": [
+            "D"
+          ]
+        }
+      ],
+      "inputs": [
+        "ocr.slide_text",
+        "asr.text",
+        "head.pitch_yaw",
+        "slide.change_events"
+      ],
+      "params_basis": {
+        "D": "工程初值",
+        "B": "课时参数"
+      },
+      "impl": {
+        "state": "manual_assisted",
+        "adapter": "OcrAdapter / SegmentMarking",
+        "reason": "Tread、Tteach、板书时长都依赖互斥片段标注（M/其它）：可人工标段，也可在接 OCR 与讲台画面后自动识别。系统负责占比计算与折分，不猜段。"
+      },
+      "annotation": "用户批注：空白（未反对），但依赖 OCR。"
+    },
+    {
+      "code": "B3",
+      "name": "参与互动",
+      "group": "B",
+      "weight": 0.3846,
+      "type": "单调型",
+      "family": "composite",
+      "construct": "课堂话语事件编码；提问层级与候答实验",
+      "definition": "学生以举手、应答、上台等方式进入教学的程度",
+      "parts": [
+        {
+          "var": "r",
+          "label": "举手率",
+          "unit": "ratio",
+          "w": 0.4,
+          "scale": {
+            "type": "monotonic",
+            "xstar": 0.2,
+            "floor": 20
+          }
+        },
+        {
+          "var": "nresp",
+          "label": "学生发言段数",
+          "unit": "人次/课时",
+          "w": 0.3,
+          "scale": {
+            "type": "monotonic",
+            "xstar": 8,
+            "floor": 20
+          }
+        },
+        {
+          "var": "rd",
+          "label": "讨论环节发言人数占比",
+          "unit": "ratio",
+          "w": 0.2,
+          "scale": {
+            "type": "monotonic",
+            "xstar": 0.8,
+            "floor": 20
+          }
+        },
+        {
+          "var": "nboard",
+          "label": "上台人次",
+          "unit": "人次",
+          "w": 0.1,
+          "scale": {
+            "type": "monotonic",
+            "xstar": 2,
+            "floor": 20
+          }
+        }
+      ],
+      "formula": "S = 0.4·S(r) + 0.3·S(nresp) + 0.2·S(rd) + 0.1·S(nboard)",
+      "formula_tex": "S=0.4\\,S(r)+0.3\\,S(n_{\\mathrm{resp}})+0.2\\,S(r_{d})+0.1\\,S(n_{\\mathrm{board}})",
+      "gates": [
+        {
+          "code": "G-B3-1",
+          "when": "纯讲授（无提问/讨论）",
+          "effect": "reduce",
+          "reason": "出「不适用」并按归一化处理，不赋低分",
+          "mode": "not_applicable"
+        },
+        {
+          "code": "G-B3-2",
+          "when": "学生机位不可用",
+          "effect": "block_score",
+          "reason": "整域不出分"
+        }
+      ],
+      "inputs": [
+        "student.hands_raised",
+        "vad.student_track",
+        "transcript.speaker_role"
+      ],
+      "params_basis": {
+        "r": "待标定",
+        "nresp": "待标定",
+        "rd": "待标定",
+        "nboard": "工程初值"
+      },
+      "impl": {
+        "state": "partial",
+        "adapter": "StudentMonitor",
+        "reason": "nresp 与 rd 可由导入转写的说话人分离结果计算；举手率与上台人次需视觉，缺失时这两项不参与。"
+      },
+      "annotation": "用户批注：空白。已按「可算部分」与「需视觉部分」拆开，缺项不补零、不重分权。"
+    }
+  ],
+  "excluded": [
+    {
+      "code": "A1",
+      "name": "手势",
+      "weight": 0.05,
+      "mark": "×",
+      "note": "1 ×",
+      "reason": "原文编号后标×，按约定不纳入本次评价",
+      "impl_when_needed": "需要姿态与手部关键点模型（MediaPipe Pose/Hands 或等价 ONNX），本机未安装；接口已预留，装上模型即可计算。"
+    },
+    {
+      "code": "A3",
+      "name": "眼神交流",
+      "weight": 0.09,
+      "mark": "×",
+      "note": "3 虹膜×",
+      "reason": "原文编号后标×，按约定不纳入本次评价",
+      "impl_when_needed": "仅头姿版可实现（需人脸关键点+头部姿态）；虹膜注视按批注判定不可行，本体已固定降级路径。"
+    },
+    {
+      "code": "A4",
+      "name": "空间行为",
+      "weight": 0.1,
+      "mark": "？",
+      "note": "4 有效格定义？",
+      "reason": "原文编号后标？，按约定不纳入本次评价",
+      "impl_when_needed": "需教师检测框与单应标定；标定参数须按教室录入。"
+    },
+    {
+      "code": "B1",
+      "name": "注意投入",
+      "weight": 0.18,
+      "mark": "？",
+      "note": "1 抬头率？",
+      "reason": "原文编号后标？，按约定不纳入本次评价",
+      "impl_when_needed": "需学生位人头检测与头姿估计；本机仅有 YuNet 人脸检测，可给出在座人数，无法给出头姿。"
+    },
+    {
+      "code": "B2",
+      "name": "分心行为",
+      "weight": 0.17,
+      "mark": "×",
+      "note": "2 ×",
+      "reason": "原文编号后标×，按约定不纳入本次评价",
+      "impl_when_needed": "手机检测需专用目标检测模型与人工标注召回率校验；本地无模型、无常模，按不出分处理。"
+    },
+    {
+      "code": "C1",
+      "name": "话语结构",
+      "weight": 0.07,
+      "mark": "？",
+      "note": "1 承接性追问数？",
+      "reason": "原文编号后标？，按约定不纳入本次评价",
+      "impl_when_needed": "导入带说话人角色的转写即可算 nf、o、W；R 需双轨时长统计，单轨时只出估算。"
+    },
+    {
+      "code": "C2",
+      "name": "活动结构",
+      "weight": 0.05,
+      "mark": "×",
+      "note": "2 ×",
+      "reason": "原文编号后标×，按约定不纳入本次评价",
+      "impl_when_needed": "需场景/活动分类模型；本地无模型，按不出分处理。"
+    },
+    {
+      "code": "C3",
+      "name": "目标达成",
+      "weight": 0.03,
+      "mark": "？×",
+      "note": "3 原始资料？×",
+      "reason": "原文编号后标？×，按约定不纳入本次评价",
+      "impl_when_needed": "需答题器/纸笔 OCR/在线测验原始数据；本系统提供录入与校验，不做自动识别。"
+    }
+  ],
+  "excluded_note": "《视频指标可行性》逐条批注：A1×、A3 虹膜×、A4 有效格定义？、B1 抬头率？、B2×、C1 承接性追问数？、C2×、C3 原始资料？×。这 8 项不纳入本次评价，剩余 A2 / A5 / B3 按原权重等比放大到 1.0000；C 组已无剩余项，整组移除。"
+}

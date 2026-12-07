@@ -1,0 +1,520 @@
+{
+  "domain": "audio",
+  "label": "音频域评价方案",
+  "scheme_version": "AUD-2026.14",
+  "source": "《培训教学音频评价指标计算规范（v3.1 版式）》；配套《培训课程评价开源模型与数据采集清单报告》",
+  "scoring_profile": "linear_100mu",
+  "groups": [
+    {
+      "code": "A",
+      "label": "课程目标匹配",
+      "weight": 0.4
+    },
+    {
+      "code": "B",
+      "label": "授课表达与口头互动",
+      "weight": 0.6
+    }
+  ],
+  "grade_lines": [],
+  "grade_note": "音频规范未内置等级线：整课达标线与关键目标由机构确认。系统只报分项、覆盖率 C_w 与加权部分和 P；七项均有可解释点分时才出完整音频分。",
+  "short_board_rules": [],
+  "complete_when_coverage": 1.0,
+  "indicators": [
+    {
+      "code": "A",
+      "name": "课程目标匹配度",
+      "group": "A",
+      "weight": 0.4,
+      "type": "比例型",
+      "family": "linear_combo",
+      "construct": "目标、讲授内容与活动对齐",
+      "definition": "由开场告知、目标及检查点覆盖、授课时长聚焦合成",
+      "parts": [
+        {
+          "var": "U",
+          "label": "告知维度",
+          "unit": "ratio",
+          "w": 0.15,
+          "scale": {
+            "type": "identity"
+          }
+        },
+        {
+          "var": "V",
+          "label": "覆盖维度",
+          "unit": "ratio",
+          "w": 0.6,
+          "scale": {
+            "type": "identity"
+          }
+        },
+        {
+          "var": "F",
+          "label": "聚焦维度 R/E",
+          "unit": "ratio",
+          "w": 0.25,
+          "scale": {
+            "type": "identity"
+          }
+        }
+      ],
+      "formula": "x_A = 0.15U + 0.60V + 0.25F；U=Σ(w_j·a_j)/Σw_j；v_j=Σ(q_jk·c_jk)/Σq_jk；V=Σ(w_j·v_j)/Σw_j；F=R/E（E=R+O+M，M=0 时定值，M>0 时区间）",
+      "formula_tex": "x_{A}=0.15\\,U+0.60\\,V+0.25\\,F",
+      "formula_tex_2": "U=\\frac{\\sum_{j} w_{j}\\,a_{j}}{\\sum_{j} w_{j}},\\quad v_{j}=\\frac{\\sum_{k} q_{jk}\\,c_{jk}}{\\sum_{k} q_{jk}},\\quad V=\\frac{\\sum_{j} w_{j}\\,v_{j}}{\\sum_{j} w_{j}},\\quad F=\\frac{R}{E},\\ E=R+O+M",
+      "rules": [
+        "场次开始前冻结批准的可观察学习结果、核心范围、目标权重与必要检查点；目标号 G、检查点号 K",
+        "开场窗 W = min(0.10×T, 300 s)，自真实开课点起算；观察窗与等级为项目口径",
+        "告知等级 a_j：全窗可判且未告知或只报标题记 0；说明可观察动作及对象记 0.5；同时交代可检验任务或成功标准记 1",
+        "覆盖等级 c_jk：只提及无支持或错误解释记 0；实质但不完整且方向正确记 0.5；充分正确且符合批准基准记 1",
+        "重复解释不累加；休息、调试、单独候答、独立学员发言排除出有效讲授 E；缺录范围影响 E 时只报已观测时长与原因",
+        "0.15／0.60／0.25 沿用原 A 域内相对权重；三维均定值才输出 S_A，有界时按全部下界/上界出区间"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-A1",
+          "when": "三维未全部定值",
+          "effect": "interval_only",
+          "reason": "只输出区间，不得给点分"
+        },
+        {
+          "code": "G-AU-A2",
+          "when": "Objective.approved = false",
+          "effect": "interval_only",
+          "reason": "目标未批准，A 不得出点分（AX14）"
+        },
+        {
+          "code": "G-AU-A3",
+          "when": "互斥时段存在重叠",
+          "effect": "block_score",
+          "reason": "聚焦维度分母不可信（AX09）"
+        }
+      ],
+      "inputs": [
+        "objective.list",
+        "checkpoint.list",
+        "transcript.teacher",
+        "evidence.grade"
+      ],
+      "params_basis": {
+        "U": "项目口径",
+        "V": "项目口径",
+        "F": "项目口径",
+        "0.15/0.60/0.25": "项目口径"
+      },
+      "impl": {
+        "state": "manual_assisted",
+        "adapter": "TranscriptImport",
+        "reason": "系统负责开场窗切分、目标/检查点清单、等级汇总与区间合成；a_j、c_jk 与主题互斥切分由人判定，须落到带时码的证据。"
+      },
+      "annotation": "用户批注：1/2/3 指标合并，互斥片段？→ 已确认按规范只计分一次；互斥性由 AX09 校验，重叠即拒绝出分。"
+    },
+    {
+      "code": "B1",
+      "name": "语速与停顿",
+      "group": "B",
+      "weight": 0.13,
+      "type": "梯形候选",
+      "family": "trapezoid",
+      "construct": "语流速度和停顿",
+      "definition": "以有效窗净发音语速中位数为原始量，同时列示停顿诊断",
+      "parts": [
+        {
+          "var": "x",
+          "label": "净语速中位数",
+          "unit": "字/分",
+          "w": 1.0,
+          "scale": {
+            "type": "trapezoid",
+            "a": 140,
+            "b": 185,
+            "c": 250,
+            "d": 330,
+            "calibrated": false
+          }
+        }
+      ],
+      "formula": "r_i = 60N_i/t_i；r'_i = 60N_i/L_i；x = median_i(r_i)；x≤a 或 x≥d → μ=0；a<x<b → μ=(x−a)/(b−a)；b≤x≤c → μ=1；c<x<d → μ=(d−x)/(d−c)；S=100μ",
+      "formula_tex": "r_{i}=\\frac{60N_{i}}{t_{i}},\\quad r'_{i}=\\frac{60N_{i}}{L_{i}},\\quad x=\\operatorname{median}_{i}(r_{i})",
+      "formula_tex_2": "\\mu(x)=\\begin{cases}0, & x\\le a\\ \\text{或}\\ x\\ge d\\\\ \\frac{x-a}{b-a}, & a<x<b\\\\ 1, & b\\le x\\le c\\\\ \\frac{d-x}{d-c}, & c<x<d\\end{cases}\\qquad S=100\\,\\mu(x)",
+      "rules": [
+        "候选设置：30 秒窗、净发音至少 5 秒、长停顿阈值 τ=1.5 秒",
+        "按场次起点切窗，跨边界按发音时间归属且仅计一次；中文按可听实读计字",
+        "同时报告两种语速、P10、P90、有效窗数、覆盖秒数、长停顿（d≥τ）次数与总时长",
+        "无有效窗、教师边界不明或字数无法复核时留空",
+        "折点 a<b≤c<d 必须由同语言同课型样本与人工可理解性评审校准并冻结，未校准只出连续量与诊断"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-B1-1",
+          "when": "参数集未冻结或 trapezoid.calibrated = false",
+          "effect": "raw_only",
+          "reason": "未校准先输出连续量与诊断，不给 μ 与分（AX13）"
+        },
+        {
+          "code": "G-AU-B1-2",
+          "when": "有效窗数为 0",
+          "effect": "block_score",
+          "reason": "无有效窗，留空"
+        }
+      ],
+      "inputs": [
+        "audio.track.teacher",
+        "vad.speech_segments",
+        "transcript.word_count",
+        "window.30s"
+      ],
+      "params_basis": {
+        "a/b/c/d": "待标定",
+        "τ": "工程初值",
+        "窗长": "工程初值"
+      },
+      "notes": "原梯形 140/185/250/330 只作为明确标注的演示配置，正式试点须由同语言同课型样本校准；未校准时本项不出分。",
+      "impl": {
+        "state": "auto_with_transcript",
+        "adapter": "AudioAnalyzer+TranscriptImport",
+        "reason": "VAD 与发音时长由本地音频分析给出；字数需转写。缺转写时只出停顿诊断与含停顿语速。"
+      },
+      "annotation": "用户批注：公式（需明确）。公式已写入 formula 与符号表，μ 与 S 的边界在计算族里实现并有单元测试。"
+    },
+    {
+      "code": "B2",
+      "name": "语调与重音",
+      "group": "B",
+      "weight": 0.09,
+      "type": "等级型",
+      "family": "grade_mean",
+      "construct": "语义焦点和词汇声调",
+      "definition": "根据标注焦点的可听突出程度给定等级并取均值",
+      "parts": [
+        {
+          "var": "x",
+          "label": "焦点等级均值 Σb_i/n",
+          "unit": "ratio",
+          "w": 1.0,
+          "scale": {
+            "type": "identity"
+          }
+        }
+      ],
+      "formula": "p = 12·log₂(F₀/F_ref) 为诊断量；b_i∈{0, 0.5, 1}；x = Σb_i/n；S = 100x",
+      "formula_tex": "p=12\\log_{2}\\!\\left(\\frac{F_{0}}{F_{\\mathrm{ref}}}\\right),\\qquad b_{i}\\in\\{0,\\ 0.5,\\ 1\\}",
+      "formula_tex_2": "x=\\frac{1}{n}\\sum_{i=1}^{n}b_{i},\\qquad S_{B2}=100\\,x",
+      "rules": [
+        "按讲授阶段抽取定义、对比、转折等实讲语句，先标注预期语义焦点，再听看声学轨迹",
+        "等级 b_i：已审听且关键信息无法辨出突出位置或重心偏移记 0；弱突出或范围含混记 0.5；突显可辨且落在预期语义焦点记 1",
+        "F₀ 用自相关音高跟踪并核对倍频、半频与跟踪失败；p=12·log₂(F₀/F_ref)，F_ref 取同教师同场可用基频中位数",
+        "语义焦点尚未讲到由 A 判断；焦点、原音或抽样覆盖不足时留空",
+        "音高、时长、声强只支撑复核，不直接折分"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-B2-1",
+          "when": "焦点等级未判或抽样覆盖不足",
+          "effect": "block_score",
+          "reason": "留空，不按 0 计"
+        },
+        {
+          "code": "G-AU-B2-2",
+          "when": "有效浊音帧不足或 F0 跟踪失败",
+          "effect": "block_score",
+          "reason": "声学轨迹不可用，先补录音或重新跟踪"
+        }
+      ],
+      "inputs": [
+        "audio.track.teacher",
+        "f0.track",
+        "manual.focus_grade"
+      ],
+      "params_basis": {
+        "三档": "项目口径",
+        "F_ref": "同场同教师基频中位数",
+        "12 半音": "声学定义"
+      },
+      "impl": {
+        "state": "manual_assisted",
+        "adapter": "AudioAnalyzer+ManualEntry",
+        "reason": "本地自相关跟踪给出逐帧 F₀、有声帧与相对半音，供复核定位；b_i 必须由人回听语义焦点后给定。"
+      },
+      "annotation": "v3.1 规范把 B2 纳入计分（9%）。《音频指标可行性》的「？具体指标（有效浊音）」在本系统落为周期性阈值＋置信度标注，技术问题不再是排除理由。"
+    },
+    {
+      "code": "B3",
+      "name": "语音可懂度",
+      "group": "B",
+      "weight": 0.1,
+      "type": "比例型",
+      "family": "ratio",
+      "construct": "听者实际辨认",
+      "definition": "独立听写中正确辨认词次占参考词次的比例",
+      "parts": [
+        {
+          "var": "x",
+          "label": "正确辨认词次比例 ΣC_l/ΣN_l",
+          "unit": "ratio",
+          "w": 1.0,
+          "scale": {
+            "type": "identity"
+          }
+        }
+      ],
+      "formula": "C_l = N_l − S_l − D_l；x = ΣC_l/ΣN_l；S = 100x；插入词单列",
+      "formula_tex": "C_{l}=N_{l}-S_{l}-D_{l},\\qquad x=\\frac{\\sum_{l} C_{l}}{\\sum_{l} N_{l}}",
+      "formula_tex_2": "S_{B3}=100\\,x",
+      "rules": [
+        "分层抽取讲授早中晚、不同术语密度与师生问答的教师片段；由独立标注者对原音建立逐词参考",
+        "冻结同义拼写、数词、专名与中文分词规则；听者须代表目标学员且未看课件或转写",
+        "统一播放条件、允许重听次数与作答范围；按最小编辑距离并用固定平局规则对齐",
+        "报告每听者值、片段数、总词次与语言/录音条件；插入词单列",
+        "未完成盲听设计、无参考词或有效收听质量不达要求时留空"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-B3-1",
+          "when": "无独立听写或无参考词",
+          "effect": "block_score",
+          "reason": "可懂度只能由独立听者实认得到，留空"
+        },
+        {
+          "code": "G-AU-B3-2",
+          "when": "有效收听条件不达要求",
+          "effect": "block_score",
+          "reason": "播放条件或听者范围不合格，结果不可比"
+        }
+      ],
+      "inputs": [
+        "manual.reference_words",
+        "manual.listener_transcript",
+        "manual.listener_profile"
+      ],
+      "params_basis": {
+        "最小编辑距离": "测量口径",
+        "分词与规范化": "冻结规则",
+        "听者范围": "项目设计"
+      },
+      "impl": {
+        "state": "manual",
+        "adapter": "ManualEntry",
+        "reason": "盲听必须由未看课件的独立听者完成，系统不做自动判定；界面负责录入逐次听写的参考词与正确词并校验合计口径。"
+      },
+      "annotation": "v3.1 规范把 B3 纳入计分（10%）。《可行性》的「？技术」指缺少可懂度测量方案；本系统按规范给录入口与编辑距离对齐口径，分数仍由听写结果决定。"
+    },
+    {
+      "code": "B4",
+      "name": "语言流畅度",
+      "group": "B",
+      "weight": 0.09,
+      "type": "等级型",
+      "family": "grade_mean",
+      "construct": "表述连续和中断修正",
+      "definition": "语义单元表达可跟随程度的等级均值",
+      "parts": [
+        {
+          "var": "x",
+          "label": "单元等级均值",
+          "unit": "ratio",
+          "w": 1.0,
+          "scale": {
+            "type": "identity"
+          }
+        }
+      ],
+      "formula": "逐语义单元 f_i∈{0,0.5,1}；x = Σf_i/n；S=100x；D_rep = 100J/N 为诊断量",
+      "formula_tex": "f_{i}\\in\\{0,\\ 0.5,\\ 1\\},\\quad x=\\frac{1}{n}\\sum_{i=1}^{n} f_{i},\\quad S=100x,\\quad D_{\\mathrm{rep}}=\\frac{100J}{N}",
+      "rules": [
+        "冻结阶段分层、语义单元边界与最小覆盖",
+        "保留填充词、重复、重启与修正的转写原文",
+        "计划停顿、强调性反复、有效自我修正按功能标注，不算妨碍事件",
+        "自动事件标签须回听确认；B1 已计量的语速与停顿共用证据，但不自动再扣 B4"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-B4-1",
+          "when": "样本覆盖或回听条件不足",
+          "effect": "block_score",
+          "reason": "留空"
+        }
+      ],
+      "inputs": [
+        "transcript.with_fillers",
+        "manual.unit_grade"
+      ],
+      "params_basis": {
+        "三档": "项目口径",
+        "D_rep": "诊断量，不计分"
+      },
+      "impl": {
+        "state": "auto_with_transcript",
+        "adapter": "TranscriptImport",
+        "reason": "系统按标点/停顿切分候选语义单元、统计重复与重启事件频率；f_i 由人给。"
+      },
+      "annotation": "用户批注：空白。"
+    },
+    {
+      "code": "B5",
+      "name": "讲解清晰度（音频可观察）",
+      "group": "B",
+      "weight": 0.1,
+      "type": "等级型",
+      "family": "grade_mean",
+      "construct": "口头解释、关联与示范",
+      "definition": "讲解单元内按适用口头行为求均值，再跨单元等权",
+      "parts": [
+        {
+          "var": "x",
+          "label": "单元行为等级均值 Σz_i/n",
+          "unit": "ratio",
+          "w": 1.0,
+          "scale": {
+            "type": "identity"
+          }
+        }
+      ],
+      "formula": "z_i = Σ_h e_ih / m_i；x = Σ_i z_i / n；S = 100x",
+      "formula_tex": "z_{i}=\\frac{1}{m_{i}}\\sum_{h=1}^{m_{i}} e_{ih}",
+      "formula_tex_2": "x=\\frac{1}{n}\\sum_{i=1}^{n} z_{i},\\qquad S_{B5}=100\\,x",
+      "rules": [
+        "按目标覆盖与授课阶段预抽完整讲解单元，先登记该单元适用的行为与判据：术语解释或有条理地表述、明确说明关联、结合例证或用语言描述示范步骤/思路",
+        "等级 e_ih：已观察且缺必要解释、没有明确关联或示范线索记 0；有尝试但听者难以重建联系或步骤记 0.5；术语与思路足够明确、关联可复述或示范可跟随记 1",
+        "单元内先按适用行为取均值，再对各单元等权汇总；对整单元报告诊断与双方复核记录",
+        "仅视图可见的证据另存视频；适用行为须事前确认，缺必需音频或最低观察覆盖时留空",
+        "A 判目标覆盖，B5 判已讲内容如何组织和解释，两者不互相替代"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-B5-1",
+          "when": "单元未登记或适用行为未知",
+          "effect": "block_score",
+          "reason": "课前登记缺失，不出分（批注所指「课前登记」即此前置条件）"
+        },
+        {
+          "code": "G-AU-B5-2",
+          "when": "缺必需音频证据或观察覆盖不足",
+          "effect": "block_score",
+          "reason": "留空"
+        }
+      ],
+      "inputs": [
+        "transcript.teacher",
+        "manual.unit_registry",
+        "manual.behavior_grade"
+      ],
+      "params_basis": {
+        "三档": "项目口径",
+        "单元划分": "项目口径",
+        "适用行为": "课前登记"
+      },
+      "impl": {
+        "state": "manual_assisted",
+        "adapter": "TranscriptImport+ManualEntry",
+        "reason": "系统按转写与停顿切候选讲解单元、列出已登记适用行为；e_ih 由人回听后给，未登记不出分。"
+      },
+      "annotation": "v3.1 规范把 B5 纳入计分（10%）。《可行性》「5 ？课前登记…×」指缺少课前登记制度；本系统把登记做成显式前置条件（G-AU-B5-1），不再是静默低分。"
+    },
+    {
+      "code": "B6",
+      "name": "口头互动应答率",
+      "group": "B",
+      "weight": 0.09,
+      "type": "比例型",
+      "family": "ratio_interval",
+      "construct": "实际邀答和师生话轮",
+      "definition": "课堂有效口头邀答中获得可听相关应答的比例",
+      "parts": [
+        {
+          "var": "x",
+          "label": "获答邀答比例 Y/Q",
+          "unit": "ratio",
+          "w": 1.0,
+          "scale": {
+            "type": "identity"
+          }
+        }
+      ],
+      "formula": "Q>0 且 M_q=0 时 x=Y/Q；Q 固定且 M_q>0 时 x ∈ [Y/Q, (Y+M_q)/Q]；S=100x",
+      "formula_tex": "x=\\frac{Y}{Q}\\quad(M_{q}=0),\\qquad x\\in\\left[\\frac{Y}{Q},\\ \\frac{Y+M_{q}}{Q}\\right]\\quad(M_{q}>0),\\qquad S=100\\,x",
+      "rules": [
+        "保留真正面向学员的口头征答（开放问题、闭合知识检查）",
+        "修辞、自问自答、管理口令剔除；同一邀答的重复催答合并",
+        "按课型事前设配对窗口与终止事件；一问多答只计一次",
+        "相关但错误的回复仍是应答，正确性另记；候答秒数=应答起点−邀答终点",
+        "无有效邀答、Q 不可靠或角色无法核实时留空"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-B6-1",
+          "when": "无有效邀答或角色无法核实",
+          "effect": "block_score",
+          "reason": "留空"
+        },
+        {
+          "code": "G-AU-B6-2",
+          "when": "M_q > 0",
+          "effect": "interval_only",
+          "reason": "只报区间，不给点分"
+        }
+      ],
+      "inputs": [
+        "transcript.turns",
+        "speaker.role",
+        "manual.pair_confirm"
+      ],
+      "params_basis": {
+        "配对窗口": "课型参数"
+      },
+      "impl": {
+        "state": "auto_with_transcript",
+        "adapter": "TranscriptImport",
+        "reason": "系统从带角色转写生成邀答与应答配对候选、按场景去重、计算候答秒数；争议配对人工确认后定值。"
+      },
+      "annotation": "用户批注：空白。"
+    },
+    {
+      "code": "C1",
+      "name": "违规或危险言论核查",
+      "group": "C",
+      "weight": 0.0,
+      "type": "核查项",
+      "family": "check",
+      "construct": "条款、上下文与人工裁定",
+      "definition": "候选和确认事件、核查覆盖及人工裁定状态",
+      "parts": [],
+      "formula": "统计去重候选数 N_cand、确认数 N_conf、实际核查范围与核查状态",
+      "rules": [
+        "保留候选事件号及起止时标、原音及前后相邻话轮、角色、候选来源、制度条款与生效版本、两名复核者结论",
+        "规则关键词或文本分类先检索候选；对照原音区分引用、否定、教学演示或警示、真实主张及角色归属",
+        "状态：no_data / pending_review / review_disputed / clear / confirmed_reject / reviewed_finding"
+      ],
+      "gates": [
+        {
+          "code": "G-AU-C1-1",
+          "when": "检测到候选事件",
+          "effect": "to_manual",
+          "reason": "转人工审核，不阻断评分"
+        },
+        {
+          "code": "G-AU-C1-2",
+          "when": "触及拒绝条款",
+          "effect": "institution_flow",
+          "reason": "启动机构流程，不计权、不自动降级"
+        }
+      ],
+      "inputs": [
+        "transcript.text",
+        "rule.keyword_set",
+        "manual.adjudication"
+      ],
+      "params_basis": {
+        "关键词表": "机构配置"
+      },
+      "impl": {
+        "state": "manual",
+        "adapter": "ManualEntry",
+        "reason": "关键词只能生成候选；确认、否定、教学演示的区分必须人工回听语境后裁定。"
+      },
+      "annotation": "用户批注：不作为门禁，检测到转由人工审核 → 已写入 AX11 与 G-AU-C1-1，权重为 0，不参与合成。"
+    }
+  ],
+  "excluded": [],
+  "excluded_note": "《音频指标可行性》曾按编号后的「？ / ？×」把 B2、B3、B5 整项排除（B2 有效浊音技术问题、B3 缺可懂度测量方案、B5 缺课前登记）。2026-12-07 按《培训教学音频评价指标计算规范（v3.1 版式）》恢复为七项计分：B2 的「有效浊音」落为周期性阈值＋置信度标注（本地自相关 F0），B3 走独立听者盲听录入，B5 走课前登记＋单元等级并设为显式门禁。权重按 v3.1 取 A 40% / B1 13% / B2 9% / B3 10% / B4 9% / B5 10% / B6 9% = 1.0000，不做等比放大；缺测时权重不重标，P 的上限为 100·C_w。C1 保留但权重 0，只做独立核查、不作门禁。"
+}

@@ -1,0 +1,1769 @@
+// app.js — 路由与视图
+import { api } from './api.js';
+import { formula as formulaHtml } from './mathml.js';
+import * as U from './ui.js';
+
+const { esc, num, pct, dt, badge, avaBadge, implBadge, table, kv, scoreBar, gradeBadge, modal, closeModal, toast } = U;
+
+const APP = {
+  onto: null, health: null, caps: null,
+  tab: {},           // 每个场次的当前页签
+  domain: 'video',   // 当前评价域
+};
+
+const list = (v) => (Array.isArray(v) ? v : (typeof v === 'string' && v.trim().startsWith('[') ? (() => { try { return JSON.parse(v); } catch (e) { return []; } })() : []));
+const $view = () => document.getElementById('view');
+const $crumb = () => document.getElementById('crumb');
+
+// ---------------- 路由 ----------------
+const ROUTES = [
+  { re: /^\/?$/, fn: viewOverview, crumb: '总览' },
+  { re: /^\/courses$/, fn: viewCourses, crumb: '课程' },
+  { re: /^\/courses\/([^/]+)$/, fn: viewCourseDetail, crumb: '课程详情', keys: ['cid'], parent: '/courses' },
+  { re: /^\/sessions$/, fn: viewSessions, crumb: '场次与建档' },
+  { re: /^\/sessions\/([^/]+)$/, fn: viewSessionDetail, crumb: '场次详情', keys: ['sid'], parent: '/sessions' },
+  { re: /^\/evaluate$/, fn: viewEvaluate, crumb: '评价执行' },
+  { re: /^\/ontology$/, fn: viewOntology, crumb: '本体' },
+  { re: /^\/ontology\/(\w+)$/, fn: viewOntologyClass, crumb: '本体 · 类', keys: ['cid'], parent: '/ontology' },
+  { re: /^\/indicators$/, fn: viewIndicators, crumb: '指标体系' },
+  { re: /^\/capabilities$/, fn: viewCapabilities, crumb: '能力矩阵' },
+  { re: /^\/data$/, fn: viewData, crumb: '数据建档' },
+  { re: /^\/db(?:\/([a-z_]+))?$/, fn: viewDb, crumb: '数据库', keys: ['table'] },
+  { re: /^\/audit$/, fn: viewAudit, crumb: '审计' },
+];
+
+async function boot() {
+  try {
+    APP.health = await api.health();
+    const db = APP.health.db || {};
+    if (db.ok) {
+      document.getElementById('health-dot').className = 'dot ok';
+      document.getElementById('health-text').textContent =
+        `已连接 · ${db.database} · 本体 ${APP.health.version}`;
+    } else {
+      // 服务活着但数据库不通：这是可恢复状态，别让用户以为整个系统坏了
+      document.getElementById('health-dot').className = 'dot bad';
+      document.getElementById('health-text').textContent = '数据库未连接 · ' + (db.database || '');
+      toast('数据库未就绪：' + (db.error || '原因不明') +
+            '。启动 MySQL 后刷新页面即可，服务不用重启。', true);
+    }
+  } catch (e) {
+    document.getElementById('health-dot').className = 'dot bad';
+    document.getElementById('health-text').textContent = '未连接：' + e.message;
+  }
+  try { APP.onto = await api.ontology(); } catch (e) { toast('本体装载失败：' + e.message, true); }
+  await route();
+  window.addEventListener('hashchange', route);
+  document.getElementById('btn-validate').onclick = () => runValidate();
+  bindSearch();
+}
+
+// 顶栏搜索：一进页面不必先知道编号——点开就列最近场次与课程，输入即过滤。
+const SEARCH = { at: 0, sessions: [], courses: [] };
+
+async function loadSearchIndex() {
+  if (Date.now() - SEARCH.at < 30000 && SEARCH.sessions.length) return;
+  const [s, c] = await Promise.all([api.sessions('limit=8'), api.courses()]);
+  SEARCH.sessions = (s.rows || []).slice(0, 8);
+  SEARCH.courses = (c.rows || []).slice(0, 8);
+  SEARCH.at = Date.now();
+}
+
+function renderSearchSug(kw) {
+  const box = document.getElementById('search-sug');
+  if (!box) return;
+  const k = String(kw || '').trim().toLowerCase();
+  const hit = (...vals) => !k || vals.some((v) => String(v || '').toLowerCase().includes(k));
+  const ss = SEARCH.sessions.filter((r) => hit(r.session_code, r.title));
+  const cs = SEARCH.courses.filter((r) => hit(r.course_code, r.name));
+  const part = [];
+  if (ss.length) {
+    part.push('<div class="sug-h">最近场次</div>');
+    ss.forEach((r) => part.push(
+      `<a href="#/sessions/${r.id}" data-go="#/sessions/${r.id}">${esc(r.session_code)} · ${esc(r.title || '')}
+        <span class="meta">${esc(String(r.session_date || '').slice(0, 10))} · ${esc(r.state || '')}</span></a>`));
+  }
+  if (cs.length) {
+    part.push('<div class="sug-h">课程</div>');
+    cs.forEach((r) => part.push(
+      `<a href="#/courses/${r.id}" data-go="#/courses/${r.id}">${esc(r.course_code)} · ${esc(r.name || '')}
+        <span class="meta">${r.session_count || 0} 场 · ${esc(r.status || '')}</span></a>`));
+  }
+  if (!part.length) part.push('<div class="sug-empty">没有匹配的场次或课程</div>');
+  box.innerHTML = part.join('');
+  box.classList.remove('hidden');
+  box.querySelectorAll('[data-go]').forEach((a) => {
+    // 用 mousedown：click 会在 blur 之后才到，先隐藏就点不中了
+    a.onmousedown = (e) => {
+      e.preventDefault();
+      box.classList.add('hidden');
+      document.getElementById('global-search').value = '';
+      location.hash = a.dataset.go;
+    };
+  });
+}
+
+function bindSearch() {
+  const input = document.getElementById('global-search');
+  const box = document.getElementById('search-sug');
+  if (!input || !box) return;
+  input.addEventListener('focus', async () => {
+    try { await loadSearchIndex(); renderSearchSug(input.value); } catch (e) { /* 索引拉不到就不提示 */ }
+  });
+  input.addEventListener('click', async () => {
+    try { await loadSearchIndex(); renderSearchSug(input.value); } catch (e) { /* 同上 */ }
+  });
+  input.addEventListener('input', () => renderSearchSug(input.value));
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { box.classList.add('hidden'); return; }
+    if (e.key === 'Enter') {
+      box.classList.add('hidden');
+      location.hash = '#/sessions?q=' + encodeURIComponent(e.target.value);
+    }
+  });
+  input.addEventListener('blur', () => setTimeout(() => box.classList.add('hidden'), 120));
+}
+
+async function route() {
+  const raw = location.hash.replace(/^#/, '') || '/';
+  const [path, qs] = raw.split('?');
+  const q = new URLSearchParams(qs || '');
+  for (const r of ROUTES) {
+    const m = r.re.exec(path);
+    if (!m) continue;
+    const params = {};
+    (r.keys || []).forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+    document.querySelectorAll('#nav a').forEach((a) => {
+      const href = a.getAttribute('href').replace('#', '');
+      a.classList.toggle('active', href === path || (href !== '/' && path.startsWith(href)));
+    });
+    $crumb().innerHTML = `${r.parent ? `<a class="crumb-back" href="#${r.parent}" title="返回上一级">← 返回</a>` : ''}<b>${esc(r.crumb)}</b>`;
+    $view().innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      await r.fn(params, q);
+    } catch (e) {
+      $view().innerHTML = `<div class="panel"><div class="panel-b">
+        <h3>加载失败</h3><p class="muted">${esc(e.message)}</p>
+        ${e.detail ? `<div class="pre"><code>${esc(JSON.stringify(e.detail, null, 1))}</code></div>` : ''}
+      </div></div>`;
+    }
+    return;
+  }
+  $view().innerHTML = '<div class="empty">页面不存在</div>';
+}
+
+async function runValidate() {
+  try {
+    const v = await api.validate();
+    const items = v.violations.slice(0, 60).map((x) => `<div class="axiom ${x.level === 'error' ? 'err' : 'warn'}">
+      <b>${esc(x.axiom)}</b> ${esc(x.message)}</div>`).join('');
+    modal('公理校验', `
+      <p class="muted small">错误 ${v.summary.error} 项，提醒 ${v.summary.warn} 项（含 AX01/AX02/AX13 装载期已校验项）。</p>
+      ${items || '<div class="empty">没有发现违反项</div>'}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------------- 总览 ----------------
+async function viewOverview() {
+  const [st, vals, sessions] = await Promise.all([
+    api.stats(), api.validate(), api.sessions('limit=8'),
+  ]);
+  const c = st.counts || {};
+  const caps = st.capabilities || { available: 0, total: 0 };
+  const cards = [
+    ['场次', c.Session || 0, `课程 ${c.Course || 0} · 教师 ${c.Teacher || 0}`],
+    ['指标结果', c.IndicatorResult || 0, `评价 ${st.evaluations || 0} 份`],
+    ['输入登记', c.InputValue || 0, `证据 ${c.Evidence || 0} 条`],
+    ['能力可用', `${caps.available}/${caps.total}`, '缺的已在能力矩阵如实标注'],
+  ];
+  const viol = vals.violations.filter((v) => v.axiom !== 'AX15').slice(0, 6);
+  $view().innerHTML = `
+    <div class="grid g4 mb">${cards.map(([k, v, s]) => `
+      <div class="panel stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`).join('')}
+    </div>
+    <div class="grid g2">
+      <div class="panel">
+        <div class="panel-h"><h2>最近场次</h2><a class="small" href="#/sessions">全部 →</a></div>
+        <div class="panel-b tight">${table([
+          { title: '场次号', key: 'session_code' },
+          { title: '日期', render: (r) => esc(String(r.session_date || '').slice(0, 10)) },
+          { title: '状态', render: (r) => badge(r.state, r.state === '已评价' ? 'ok' : '') },
+          { title: '评价', render: (r) => (r.evaluations || []).map((e) => `${e.domain === 'video' ? '视' : '音'} ${wOrNull(e.total_w, 1)}`).join(' / ') || '—' },
+        ], (sessions.rows || []))}</div>
+      </div>
+      <div class="panel">
+        <div class="panel-h"><h2>公理校验</h2><span class="small muted">错误 ${vals.summary.error} · 提醒 ${vals.summary.warn}</span></div>
+        <div class="panel-b">
+          ${viol.length ? viol.map((v) => `<div class="axiom ${v.level === 'error' ? 'err' : 'warn'}"><b>${esc(v.axiom)}</b> ${esc(v.message)}</div>`).join('')
+      : '<div class="muted small">未发现违反项。AX01/AX02/AX13 在装载期已校验权重与参数依据。</div>'}
+          <div class="hr"></div>
+          <div class="small muted">本体 ${esc(APP.onto?.summary?.label || '')} v${esc(APP.onto?.summary?.version || '')} ·
+            ${APP.onto?.summary?.counts?.classes} 类 / ${APP.onto?.summary?.counts?.relations} 关系 /
+            ${APP.onto?.summary?.counts?.axioms} 公理 / ${APP.onto?.summary?.counts?.indicators} 指标</div>
+        </div>
+      </div>
+    </div>`;
+}
+
+// ---------------- 场次列表 ----------------
+async function viewSessions(params, q) {
+  const kw = q.get('q') || '';
+  const res = await api.sessions((kw ? 'q=' + encodeURIComponent(kw) : '') + '&limit=100');
+  const courses = await api.entities('Course', 'limit=100');
+  const teachers = await api.entities('Teacher', 'limit=100');
+  const cMap = {};
+  (courses.rows || []).forEach((c) => { cMap[c.id] = c; });
+  $view().innerHTML = `
+    <div class="panel">
+      <div class="panel-h">
+        <h2>场次 <span class="small muted">共 ${res.total} 条</span></h2>
+        <div class="row">
+          <button class="primary" id="btn-new-session">+ 新建场次</button>
+        </div>
+      </div>
+      <div class="panel-b tight">
+        ${table([
+    { title: '场次号', render: (r) => `<a href="#/sessions/${r.id}">${esc(r.session_code)}</a>` },
+    { title: '标题', key: 'title' },
+    { title: '课程', render: (r) => (r.course_id && cMap[r.course_id]
+      ? `<a class="small" href="#/courses/${r.course_id}">${esc(cMap[r.course_id].course_code)}</a>`
+      : '<span class="muted small">未关联</span>') },
+    { title: '日期', render: (r) => esc(String(r.session_date || '').slice(0, 10)) },
+    { title: 'T（秒）', key: 'planned_span_s', cls: 'num' },
+    { title: '在座', key: 'seat_count', cls: 'num' },
+    { title: '状态', render: (r) => badge(r.state, r.state === '已评价' ? 'ok' : r.state === '已复核' ? 'info' : '') },
+    { title: '评价', render: (r) => (r.evaluations || []).map((e) =>
+      `<span class="chip">${e.domain === 'video' ? '视频' : '音频'} ${wOrNull(e.total_w, 1)} · C=${c3(e.coverage_c)}</span>`).join(' ') || '<span class="muted">—</span>' },
+    { title: '', render: (r) => `<a class="small" href="#/sessions/${r.id}">详情 →</a>` },
+  ], res.rows, { empty: '还没有场次，先新建一个' })}
+      </div>
+    </div>`;
+  document.getElementById('btn-new-session').onclick = () => newSessionModal(courses.rows || [], teachers.rows || []);
+}
+
+async function newSessionModal(courses, teachers, opts = {}) {
+  const onto = APP.onto;
+  const cls = onto.classes.find((c) => c.id === 'Session');
+  const body = `
+    ${U.formHtml(cls.fields, { planned_span_s: 2700, session_date: new Date().toISOString().slice(0, 10) }, 2)}
+    <label class="fld"><span>所属课程</span>
+      <select id="rel_course"><option value=""></option>
+      ${courses.map((c) => `<option value="${c.id}" ${opts.courseId === c.id ? 'selected' : ''}>${esc(c.course_code)} · ${esc(c.name)}</option>`).join('')}</select></label>
+    <label class="fld"><span>授课教师</span>
+      <select id="rel_teacher"><option value=""></option>
+      ${teachers.map((t) => `<option value="${t.id}">${esc(t.teacher_code)} · ${esc(t.name)}</option>`).join('')}</select></label>`;
+  const box = modal('新建场次', body, [
+    { label: '取消' },
+    {
+      label: '创建', primary: true, onClick: async () => {
+        const form = document.getElementById('modal-body');
+        const data = U.collect(form, cls.fields);
+        const cid = form.querySelector('#rel_course').value;
+        const tid = form.querySelector('#rel_teacher').value;
+        if (cid) data.hasSession = cid;
+        if (tid) data.taughtBy = tid;
+        try {
+          const row = await api.create('Session', data);
+          toast('已创建场次 ' + row.session_code);
+          location.hash = opts.stayCourse ? '#/courses/' + cid : '#/sessions/' + row.id;
+        } catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
+  return box;
+}
+
+// ---------------- 课程（建档 / 场次关联 / 整体评价） ----------------
+const NULL_CELL = '<span class="muted" title="证据不足，不出分">空</span>';
+// 分数保留固定小数位：80 与 80.0 在"这门课多少分"上是同一件事，但前者看着像没算完
+const wOrNull = (v, d = 1) => (v === null || v === undefined ? NULL_CELL : Number(v).toFixed(d));
+// 覆盖率保留三位小数：1 与 1.000 在"是否满覆盖"这件事上不是一回事
+const c3 = (v) => (v === null || v === undefined ? '—' : Number(v).toFixed(3));
+
+function rollupCell(ev, digit = 1) {
+  if (!ev) return '<span class="muted">—</span>';
+  return `<span class="small">${wOrNull(ev.total_w, digit)}</span> ${gradeBadge(ev.grade)}`;
+}
+
+async function viewCourses() {
+  const res = await api.courses();
+  $view().innerHTML = `
+    <div class="panel">
+      <div class="panel-h"><h2>课程 <span class="small muted">共 ${res.total} 门</span></h2>
+        <button class="primary" id="btn-new-course">+ 新建课程</button></div>
+      <div class="panel-b tight">${table([
+    { title: '课程号', render: (r) => `<a href="#/courses/${r.id}">${esc(r.course_code)}</a>` },
+    { title: '名称', key: 'name' },
+    { title: '场次', render: (r) => `${r.session_count} 场<span class="tiny muted"> · 已评 ${r.evaluated_sessions}</span>` },
+    { title: '视频 W', render: (r) => rollupCell((r.rollups || {}).video) },
+    { title: '音频 P', render: (r) => rollupCell((r.rollups || {}).audio) },
+    { title: '', render: (r) => `<a class="small" href="#/courses/${r.id}">详情 →</a>` },
+  ], res.rows, { empty: '还没有课程，先建一门' })}</div>
+      <div class="panel-b"><div class="tiny muted">课程级按课时加权汇总，不合成跨域总分（${esc(res.rollup_version)}）</div></div>
+    </div>`;
+  document.getElementById('btn-new-course').onclick = () => newCourseModal();
+}
+
+function newCourseModal() {
+  const cls = APP.onto.classes.find((c) => c.id === 'Course');
+  const body = U.formHtml(cls.fields, {}, 2);
+  modal('新建课程', body, [
+    { label: '取消' },
+    {
+      label: '创建', primary: true, onClick: async () => {
+        const data = U.collect(document.getElementById('modal-body'), cls.fields);
+        try {
+          const row = await api.courseCreate(data);
+          toast('已建课程 ' + row.course_code);
+          location.hash = '#/courses/' + row.id;
+        } catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
+}
+
+async function viewCourseDetail(params) {
+  const cid = params.cid;
+  const d = await api.course(cid);
+  const c = d.course;
+  const st = d.stats || {};
+  const rolls = d.rollups || {};
+  const sessions = d.sessions || [];
+  const sRows = sessions.map((r) => {
+    const s = r.session;
+    const ev = r.evaluations || {};
+    return `<tr>
+      <td><a href="#/sessions/${s.id}">${esc(s.session_code)}</a><div class="tiny muted">${esc(String(s.session_date || '').slice(0, 10))}</div></td>
+      <td>${esc(s.title || '')}</td>
+      <td class="num">${esc(r.weight)}s${r.weight_basis === 'fallback_equal' ? '<div class="tiny muted">缺课时·等权</div>' : ''}</td>
+      <td>${rollupCell(ev.video)}</td>
+      <td>${rollupCell(ev.audio)}</td>
+      <td>${badge(s.state, s.state === '已评价' ? 'ok' : '')}</td>
+      <td><button class="mini" data-detach="${s.id}">移出</button></td>
+    </tr>`;
+  }).join('');
+
+  const domBlock = (dom, label, unit) => {
+    const e = rolls[dom];
+    if (!e) {
+      return `<div class="panel-b" style="border-top:1px solid var(--line-2)">
+        <div class="row"><b>${label}</b><span class="spacer"></span>${badge('尚未计算', 'gray')}</div>
+        <div class="small muted mt">还没有课程级 ${label} 汇总。点上方「计算整体评价」按课时加权生成。</div></div>`;
+    }
+    const roll = e.rollup || {};
+    const inc = roll.included || [];
+    return `<div class="panel-b" style="border-top:1px solid var(--line-2)">
+      <div class="row"><b>${label}</b>
+        <span class="spacer"></span>
+        ${badge(`纳入 ${roll.evaluated_count || 0}/${roll.session_count || 0} 场`, 'gray')}
+        ${e.status === '已发布' ? badge('已发布', 'ok') : badge('草稿', 'gray')}</div>
+      <div class="row mt" style="gap:26px;align-items:flex-end">
+        <div><div class="k small muted">${unit}</div><div style="font-size:30px;font-weight:650">${wOrNull(e.total_w, 1)}</div></div>
+        <div><div class="k small muted">课时加权覆盖率 C</div><div style="font-size:22px">${c3(e.coverage_c)}</div></div>
+        <div><div class="k small muted">等级</div><div style="font-size:20px;margin-top:2px">${gradeBadge(e.grade)}</div></div>
+      </div>
+      ${roll.grade_note ? `<div class="small muted mt">${esc(roll.grade_note)}</div>` : ''}
+      ${inc.length ? `<table class="tbl compact mt">
+        <thead><tr><th>场次</th><th>日期</th><th>课时权重</th><th>${unit}</th><th>C</th><th>等级</th><th>状态</th></tr></thead>
+        <tbody>${inc.map((i) => `<tr>
+          <td>${esc(i.session)}</td><td class="tiny">${esc(i.date || '')}</td>
+          <td class="num">${esc(i.weight)}s</td>
+          <td class="num">${wOrNull(i.total_w, 1)}</td>
+          <td class="num">${c3(i.coverage_c)}</td>
+          <td>${gradeBadge(i.grade)}</td>
+          <td class="tiny">${esc(i.status || '')}</td></tr>`).join('')}</tbody></table>` : ''}
+      ${(roll.missing || []).length ? `<div class="tiny muted mt">未纳入：
+        ${roll.missing.map((m) => esc(m.session)).join('、')}（${esc((roll.missing[0] || {}).reason || '')}）</div>` : ''}
+    </div>`;
+  };
+
+  $view().innerHTML = `
+    <div class="panel mb"><div class="panel-b">
+      <div class="row">
+        <div style="flex:1;min-width:240px">
+          <h1 style="margin-bottom:4px">${esc(c.name)}</h1>
+          <div class="small muted">${esc(c.course_code)} ·
+            ${esc(c.org || '未填机构')} ·
+            目标版本 ${esc(c.objective_version || '—')}</div>
+          <div class="row mt">${badge(c.status || '启用', 'gray')}
+            ${badge(`${st.session_count} 场`, 'info')}
+            ${badge(`已评 视频 ${st.evaluated_video} / 音频 ${st.evaluated_audio}`, 'gray')}
+            ${badge(`总课时 ${st.total_span_s}s`, 'gray')}</div>
+        </div>
+        <div class="row"><a class="btn" href="#/data?c=Course">数据建档</a></div>
+      </div>
+    </div></div>
+    <div class="grid g2">
+      <div class="panel">
+        <div class="panel-h"><h2>课程场次</h2>
+          <div class="row">
+            <button id="btn-new-session-here">+ 新建场次</button>
+            <button class="primary" id="btn-attach">+ 纳入场次</button>
+          </div></div>
+        <div class="panel-b tight">
+          ${sRows ? `<table class="tbl"><thead><tr><th>场次</th><th>标题</th><th>课时</th>
+            <th>视频</th><th>音频</th><th>状态</th><th></th></tr></thead><tbody>${sRows}</tbody></table>`
+      : '<div class="empty">这门课还没有关联场次</div>'}
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-h"><h2>整体课程评价</h2>
+          <button class="primary" id="btn-rollup">计算整体评价</button></div>
+        ${domBlock('video', '视频域', 'W')}
+        ${domBlock('audio', '音频域', 'P')}
+      </div>
+    </div>`;
+
+  document.getElementById('btn-rollup').onclick = async (e) => {
+    e.target.disabled = true;
+    try {
+      await api.courseEval(cid);
+      toast('课程整体评价已生成');
+      viewCourseDetail(params);
+    } catch (err) { toast(err.message, true); e.target.disabled = false; }
+  };
+  document.getElementById('btn-attach').onclick = () => attachSessionsModal(cid, params);
+  document.getElementById('btn-new-session-here').onclick = async () => {
+    const teachers = await api.entities('Teacher', 'limit=100');
+    newSessionModal([{ id: c.id, course_code: c.course_code, name: c.name }],
+      teachers.rows || [], { courseId: c.id, stayCourse: true });
+  };
+  document.querySelectorAll('[data-detach]').forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm('把该场次移出本课程？（场次本身与评价结果都保留）')) return;
+      try {
+        await api.courseAttach(cid, [b.dataset.detach], 'detach');
+        toast('已移出'); viewCourseDetail(params);
+      } catch (e2) { toast(e2.message, true); }
+    };
+  });
+}
+
+async function attachSessionsModal(cid, params) {
+  const res = await api.sessions('limit=200');
+  const free = (res.rows || []).filter((s) => !s.course_id);
+  if (!free.length) { toast('没有未归属课程的场次'); return; }
+  const body = `<div class="small muted mb">勾选要纳入本课程的场次（已归属其它课程的场次需先移出）</div>
+    <div class="grid g1">${free.map((s) => `<label class="fld" style="flex-direction:row;align-items:center;gap:8px">
+      <input type="checkbox" value="${s.id}" data-attach>
+      <span>${esc(s.session_code)} · ${esc(s.title || '')} · ${esc(String(s.session_date || '').slice(0, 10))}</span>
+    </label>`).join('')}</div>`;
+  modal('纳入场次', body, [
+    { label: '取消' },
+    {
+      label: '纳入', primary: true, onClick: async () => {
+        const ids = Array.from(document.querySelectorAll('[data-attach]:checked')).map((x) => x.value);
+        if (!ids.length) { toast('没有勾选场次', true); throw new Error('empty'); }
+        try {
+          const r = await api.courseAttach(cid, ids, 'attach');
+          toast(`已纳入 ${r.count} 场` + (r.failed.length ? `，${r.failed.length} 场失败` : ''));
+          viewCourseDetail(params);
+        } catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
+}
+
+// ---------------- 场次详情 ----------------
+async function viewSessionDetail(params, q) {
+  const sid = params.sid;
+  const ov = await api.overview(sid);
+  if (q && q.get('tab')) APP.tab[sid] = q.get('tab');
+  // 从「待录入」跳进来时带 d=域：A / B3 / C1 两个域同名，光看编号分不出该切哪一域，
+  // 不切域就会出现"点 B5 却落在视频域、卡片根本不存在"。
+  if (q && ['video', 'audio'].includes(q.get('d'))) APP.domain = q.get('d');
+  const tab = APP.tab[sid] || 'overview';
+  const s = ov.session;
+  // 这里的 crumb 是"场次级"的，会覆盖 route() 写的那一行；
+  // 覆盖时必须把「← 返回」一起带上，否则进了场次就没有回上一级的入口。
+  $crumb().innerHTML = `<a class="crumb-back" href="#/sessions" title="返回场次列表">← 返回</a>`
+    + `<b>${esc(s.session_code)}</b> · ${esc(s.title || '')}`;
+  const tabs = [
+    ['overview', '概览'], ['assets', '媒资与预处理'], ['objectives', '目标与检查点'],
+    ['inputs', '录入与计算'], ['results', '评价结果'], ['manifest', '上云清单'], ['review', '证据与复核'],
+  ];
+  $view().innerHTML = `
+    <div class="panel mb">
+      <div class="panel-b">
+        <div class="row">
+          <div style="flex:1;min-width:240px">
+            <h1 style="margin-bottom:4px">${esc(s.title || s.session_code)}</h1>
+            <div class="small muted">
+              ${esc(s.session_code)} · ${esc(String(s.session_date || '').slice(0, 10))} ${esc(s.start_time || '')} ·
+              T=${esc(s.planned_span_s)}s · 在座 ${esc(s.seat_count || '—')} 人
+              ${ov.course ? ` · <a href="#/courses/${ov.course.id}">课程 ${esc(ov.course.name)}</a>` : ' · <span class="muted">未关联课程</span>'}
+              ${ov.teacher ? ` · 教师 ${esc(ov.teacher.name)}` : ''}
+            </div>
+          </div>
+          <div class="row">${badge(s.state, s.state === '已评价' ? 'ok' : '')}</div>
+        </div>
+      </div>
+    </div>
+    <div class="tabs">${tabs.map(([k, label]) => `<button class="${k === tab ? 'active' : ''}" data-tab="${k}">${label}</button>`).join('')}</div>
+    <div id="tab-body"></div>`;
+  document.querySelectorAll('[data-tab]').forEach((b) => {
+    b.onclick = () => { APP.tab[sid] = b.dataset.tab; viewSessionDetail(params); };
+  });
+  const body = document.getElementById('tab-body');
+  if (tab === 'overview') body.innerHTML = tabOverview(ov);
+  else if (tab === 'assets') await tabAssets(body, sid, ov);
+  else if (tab === 'objectives') await tabObjectives(body, sid, ov);
+  else if (tab === 'inputs') await tabInputs(body, sid);
+  else if (tab === 'results') await tabResults(body, sid);
+  else if (tab === 'manifest') await tabManifest(body, sid);
+  else if (tab === 'review') await tabReview(body, sid, ov);
+  // 从「待录入」跳进来时，直接把那一张卡滚到眼前并高亮，不用在 g2 长列表里自己找
+  const focusCode = q && q.get('ind');
+  if (focusCode) {
+    const card = document.getElementById('ind-' + focusCode);
+    if (card) {
+      card.classList.add('focus');
+      card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const first = card.querySelector('input[data-var]');
+      if (first) setTimeout(() => first.focus({ preventScroll: true }), 350);
+    } else if (tab !== 'inputs') {
+      toast(`本域没有 ${focusCode} 这一项，已切到录入与计算`, true);
+    }
+  }
+}
+
+function tabOverview(ov) {
+  const s = ov.session;
+  const evs = ov.evaluations || [];
+  const evCards = ['video', 'audio'].map((d) => {
+    const e = evs.find((x) => x.domain === d);
+    const nInd = APP.onto?.schemes?.[d]?.indicator_count || 0;
+    const label = (d === 'video' ? '视频域' : '音频域') + (nInd ? `（${nInd} 项）` : '');
+    if (!e) return `<div class="panel stat"><div class="k">${label}</div><div class="v muted">未评</div><div class="s">去「录入与计算」执行</div></div>`;
+    return `<div class="panel stat">
+      <div class="k">${label} · ${esc(e.evaluation_code || '')}</div>
+      <div class="v">${wOrNull(e.total_w, 1)}<span class="small muted"> / 100</span></div>
+      <div class="s">覆盖率 C=${num(e.coverage_c, 3)} · ${gradeBadge(e.grade)} ${e.status === '已发布' ? badge('已发布', 'ok') : badge('草稿', 'gray')}</div>
+      <div class="mt">${scoreBar(e.total_w)}</div>
+    </div>`;
+  }).join('');
+  return `
+    <div class="grid g2 mb">${evCards}</div>
+    <div class="grid g2">
+      <div class="panel"><div class="panel-h"><h2>基本信息</h2></div><div class="panel-b">
+        ${kv([
+    ['场次号', esc(s.session_code)], ['开课日期', esc(String(s.session_date || '').slice(0, 10))],
+    ['真实开课点', esc(s.start_time)], ['计划评价跨度 T', esc(s.planned_span_s) + ' 秒'],
+    ['在座人数 Nseat', esc(s.seat_count)],
+    ['参训者', (ov.participants || 0) + ' 人'], ['目标数', (ov.objectives || []).length + ' 个'],
+    ['媒资', (ov.assets || []).length + ' 个'], ['证据', (ov.evidence || 0) + ' 条'],
+  ])}</div></div>
+      <div class="panel"><div class="panel-h"><h2>指标结果一览</h2><span class="small muted">${(ov.results || []).length} 条</span></div>
+        <div class="panel-b tight">${table([
+    { title: '域', render: (r) => badge(r.domain === 'video' ? '视频' : '音频', 'gray') },
+    { title: '指标', key: 'indicator_code' },
+    { title: '可用性', render: (r) => avaBadge(r.availability) },
+    { title: '原始量', render: (r) => (r.raw_value === null ? '—' : num(r.raw_value, 3)) },
+    { title: '分', render: (r) => (r.score === null ? '—' : `<b>${num(r.score, 1)}</b>`) },
+  ], (ov.results || []), { empty: '尚未计算，去「录入与计算」执行一次', cls: 'compact' })}</div></div>
+    </div>`;
+}
+
+async function tabAssets(body, sid, ov) {
+  const caps = APP.caps || (APP.caps = await api.capabilities());
+  const avail = Object.fromEntries(caps.items.map((i) => [i.code, i.available]));
+  const rows = (ov.assets || []).map((a) => {
+    const st = a.state || '';
+    const uploaded = a.origin === 'uploaded';
+    return `<tr>
+      <td><input type="checkbox" class="sel" data-sel="${a.id}" style="width:auto"></td>
+      <td><b>${esc(a.asset_code)}</b><div class="tiny muted">${esc(a.role || '')} · ${uploaded ? '上传副本' : '就地登记'}</div></td>
+      <td>${esc(a.kind)}</td>
+      <td class="small"><span class="cell-clip" title="${esc(a.path)}">${esc(a.path)}</span></td>
+      <td class="num">${num(a.duration_s, 1)}</td>
+      <td class="num">${esc(a.sample_rate || '—')}${a.channels ? ' / ' + a.channels + 'ch' : ''}</td>
+      <td>${badge(st, st === '预处理完成' ? 'ok' : st === '预处理失败' ? 'bad' : '')}</td>
+      <td>
+        <button class="mini" data-pp="${a.id}">预处理</button>
+        <button class="mini" data-tr="${a.id}">导入转写</button>
+        <button class="mini" data-del="${a.id}">删除</button>
+        <a class="mini btn" href="/api/assets/${a.id}/frames?masked=1" target="_blank">看帧</a>
+      </td></tr>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="panel mb"><div class="panel-h"><h2>媒体资产</h2>
+      <div class="row">
+        <input type="file" id="up-file" multiple accept="video/*,audio/*,.pptx,.ppt,.pdf,.docx,.doc,.txt,.md" style="display:none">
+        <button class="primary mini" id="btn-upload">批量上传</button>
+        <button class="mini" id="btn-add-asset">挂载本机文件</button>
+        <button class="mini" id="btn-pp-sel">批量预处理</button>
+        <button class="mini" id="btn-del-sel">删除选中</button>
+      </div></div>
+      <div class="panel-b">
+        <div id="drop-zone" class="drop-zone">
+          <b>把视频 / 音频 / 课件拖到这里</b>，或点「批量上传」一次选多个文件。
+          <div class="tiny muted mt">上传后自动跑本地预处理（音频→16k 副本与 VAD，视频→抽帧/打码/ROI，课件→页数与标题）。
+            上传只保存副本，删除时只删副本；就地登记的源文件永远不动。</div>
+        </div>
+        <div id="up-progress" class="mt"></div>
+      </div>
+      <div class="panel-b tight">${rows ? `<table class="tbl"><thead><tr>
+        <th style="width:28px"><input type="checkbox" id="sel-all" style="width:auto"></th>
+        <th>资产</th><th>类型</th><th>路径</th><th class="num">时长</th><th class="num">采样/声道</th><th>状态</th><th>操作</th>
+      </tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">尚未挂载媒资</div>'}</div></div>
+    <div class="grid g2">
+      <div class="panel"><div class="panel-h"><h2>本地预处理</h2><span class="small muted">ffmpeg ${avail.ffmpeg ? '可用' : '缺失'}</span></div>
+        <div class="panel-b">
+          <p class="small muted">按顺序执行：探测 → 抽 16 kHz 单声道副本 → VAD/停顿/F0 → 抽帧 → 人脸打码 → ROI。
+          没有 ffmpeg 的步骤会标「跳过」并说明原因。</p>
+          <div class="row">
+            <button id="pp-all">跑全部步骤</button>
+            <button id="pp-audio">只跑音频</button>
+            <button id="pp-video">只跑视频</button>
+          </div>
+          <div id="pp-log" class="mt"></div>
+        </div></div>
+      <div class="panel"><div class="panel-h"><h2>转写导入</h2><span class="small muted">无本地 ASR 时的补位</span></div>
+        <div class="panel-b">
+          <p class="small muted">支持 SRT / JSON / TSV / 带时码纯文本。行首可用 [师] / [生] 或 teacher/student 标注角色，
+          有了角色才能算 B6 与 C1。</p>
+          <label class="fld"><span>粘贴内容</span><textarea id="tr-text" placeholder="1&#10;00:00:01,000 --> 00:00:04,000&#10;[师] 这一页的四个维度分别是什么？"></textarea></label>
+          <div class="row"><select id="tr-fmt" style="width:130px">
+            <option value="">自动识别</option><option>srt</option><option>json</option><option>tsv</option><option>txt</option>
+          </select><button id="btn-import-tr" class="primary">导入</button></div>
+        </div></div>
+    </div>`;
+
+  const aid = () => (ov.assets || [])[0]?.id;
+  const fileInput = document.getElementById('up-file');
+  const prog = document.getElementById('up-progress');
+  const doUpload = async (fileList) => {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+    prog.innerHTML = `<div class="small muted">上传中 0%（${files.length} 个文件）…</div>`;
+    try {
+      const r = await api.upload(sid, files, {
+        onProgress: (p) => {
+          prog.innerHTML = `<div class="small muted">上传中 ${Math.round(p * 100)}%（${files.length} 个文件）…</div>`;
+        },
+      });
+      renderUploadLog(r);
+      toast(`已上传 ${r.count} 个文件${r.failed && r.failed.length ? `，${r.failed.length} 个失败` : ''}`,
+        !!(r.failed && r.failed.length));
+      if (r.count) setTimeout(() => viewSessionDetail({ sid }), 700);
+    } catch (e) {
+      prog.innerHTML = `<div class="axiom err">${esc(e.message)}</div>`;
+      toast(e.message, true);
+    }
+  };
+  const selected = () => Array.from(document.querySelectorAll('[data-sel]:checked')).map((b) => b.dataset.sel);
+  const selAll = document.getElementById('sel-all');
+  if (selAll) selAll.onchange = () => document.querySelectorAll('[data-sel]').forEach((c) => { c.checked = selAll.checked; });
+  const confirmDelete = (ids) => {
+    if (!ids.length) return toast('先勾选要删除的资产', true);
+    const names = ids.map((id) => (ov.assets || []).find((a) => a.id === id)?.asset_code || id).join('、');
+    modal('删除媒资', `<p>确定删除 <b>${esc(names)}</b>？</p>
+      <p class="small muted">上传副本会连同文件一起删除；就地登记的原片只解除登记，不会动你的源文件。</p>`, [
+      { label: '取消' },
+      {
+        label: '删除', primary: true, onClick: async () => {
+          try {
+            const r = await api.deleteAssets(sid, ids);
+            toast(`已删除 ${r.count} 个${r.files_removed ? `，文件 ${r.files_removed} 个` : ''}`);
+            viewSessionDetail({ sid });
+          } catch (e) { toast(e.message, true); }
+        },
+      },
+    ]);
+  };
+  document.getElementById('btn-upload').onclick = () => fileInput.click();
+  fileInput.onchange = () => { doUpload(fileInput.files); fileInput.value = ''; };
+  const dz = document.getElementById('drop-zone');
+  if (dz) {
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('hot'); };
+    dz.ondragleave = () => dz.classList.remove('hot');
+    dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('hot'); doUpload(e.dataTransfer.files); };
+  }
+  document.getElementById('btn-pp-sel').onclick = async () => {
+    const ids = selected();
+    if (!ids.length) return toast('先勾选要预处理的资产', true);
+    prog.innerHTML = '<div class="small muted">预处理中…</div>';
+    try {
+      const r = await api.preprocessBatch(sid, ids);
+      renderBatchLog(r);
+      toast(r.ok ? '批量预处理完成' : '有步骤未完成，见日志', !r.ok);
+    } catch (e) { prog.innerHTML = `<div class="axiom err">${esc(e.message)}</div>`; }
+  };
+  document.getElementById('btn-del-sel').onclick = () => confirmDelete(selected());
+  document.querySelectorAll('[data-del]').forEach((b) => {
+    b.onclick = () => confirmDelete([b.dataset.del]);
+  });
+  document.querySelectorAll('[data-pp]').forEach((b) => {
+    b.onclick = async () => {
+      const r = await api.preprocess(sid, b.dataset.pp, ['probe', 'audio', 'vad', 'frames', 'mask', 'roi']);
+      renderPpLog(r);
+      toast(r.ok ? '预处理完成' : '部分步骤未完成，见日志', !r.ok);
+    };
+  });
+  document.querySelectorAll('[data-tr]').forEach((b) => {
+    b.onclick = () => { document.getElementById('tr-text').focus(); toast('在右侧粘贴转写内容后导入'); };
+  });
+  const ppAll = document.getElementById('pp-all');
+  if (ppAll) ppAll.onclick = async () => {
+    if (!aid()) return toast('先挂载媒资', true);
+    const r = await api.preprocess(sid, aid(), ['probe', 'audio', 'vad', 'frames', 'mask', 'roi']);
+    renderPpLog(r);
+  };
+  const ppAudio = document.getElementById('pp-audio');
+  if (ppAudio) ppAudio.onclick = async () => {
+    const a = (ov.assets || []).find((x) => x.kind === 'audio') || (ov.assets || [])[0];
+    if (!a) return toast('先挂载媒资', true);
+    const r = await api.preprocess(sid, a.id, ['probe', 'audio', 'vad']);
+    renderPpLog(r);
+  };
+  const ppVideo = document.getElementById('pp-video');
+  if (ppVideo) ppVideo.onclick = async () => {
+    // 视频步骤只处理 video 类型：拿音频跑抽帧只会全标「跳过」，看着像失败
+    const a = (ov.assets || []).find((x) => x.kind === 'video');
+    if (!a) return toast('还没有视频媒资——只跑视频需要先上传/挂载一个视频', true);
+    const r = await api.preprocess(sid, a.id, ['probe', 'frames', 'mask', 'roi']);
+    renderPpLog(r);
+  };
+  const btnImport = document.getElementById('btn-import-tr');
+  if (btnImport) btnImport.onclick = async () => {
+    if (!aid()) return toast('先挂载媒资', true);
+    const text = document.getElementById('tr-text').value.trim();
+    if (!text) return toast('先粘贴转写内容', true);
+    try {
+      const r = await api.transcript(sid, aid(), { text, format: document.getElementById('tr-fmt').value || undefined });
+      toast(`已导入 ${r.segments} 段、${r.word_count} 字`);
+      document.getElementById('tr-text').value = '';
+      viewSessionDetail({ sid });
+    } catch (e) { toast(e.message, true); }
+  };
+  const btnAdd = document.getElementById('btn-add-asset');
+  if (btnAdd) btnAdd.onclick = () => addAssetModal(sid, ov);
+}
+
+function renderUploadLog(r) {
+  const el = document.getElementById('up-progress');
+  if (!el) return;
+  const created = (r.created || []).map((a) => `<tr><td>${esc(a.asset_code)}</td><td>${esc(a.kind)}</td>
+    <td class="small">${esc(a.original_name || '')}</td>
+    <td class="num">${a.size_bytes ? (a.size_bytes / 1024 / 1024).toFixed(2) + ' MB' : '—'}</td></tr>`).join('');
+  const runs = (r.runs || []).map((x) => {
+    if (x.error) return `<div class="axiom err">${esc(x.asset)}：${esc(x.error)}</div>`;
+    const steps = (x.run?.steps || []).map((s) => `${esc(s.step)}·${esc(s.state)}`).join('　');
+    return `<div class="small">${esc(x.asset)}：${steps || '未执行预处理'}</div>`;
+  }).join('');
+  const failed = (r.failed || []).map((f) => `<div class="axiom err">${esc(f.file)}：${esc(f.error)}</div>`).join('');
+  el.innerHTML = `
+    ${created ? `<table class="tbl compact"><thead><tr><th>资产</th><th>类型</th><th>原文件名</th><th class="num">大小</th></tr></thead>
+      <tbody>${created}</tbody></table>` : ''}
+    ${runs ? `<div class="mt">${runs}</div>` : ''}
+    ${failed}`;
+}
+
+function renderBatchLog(r) {
+  const el = document.getElementById('up-progress');
+  if (!el) return;
+  el.innerHTML = (r.items || []).map((x) => {
+    if (x.run?.steps) {
+      const ok = x.run.ok;
+      return `<div class="small">${badge(x.asset, ok ? 'ok' : 'warn')} ${x.run.steps.map((s) => `${esc(s.step)}·${esc(s.state)}`).join('　')}</div>`;
+    }
+    return `<div class="axiom err">${esc(x.asset)}：${esc(x.error || '未知错误')}</div>`;
+  }).join('') || '<div class="small muted">没有可处理的资产</div>';
+}
+
+function renderPpLog(r) {
+  const el = document.getElementById('pp-log');
+  if (!el) return;
+  el.innerHTML = `<table class="tbl compact"><thead><tr><th>步骤</th><th>状态</th><th>信息</th></tr></thead>
+    <tbody>${r.steps.map((s) => `<tr><td>${esc(s.step)}</td>
+      <td>${badge(s.state, s.state === '完成' ? 'ok' : s.state === '失败' ? 'bad' : 'gray')}</td>
+      <td class="small">${esc(s.message || '')}</td></tr>`).join('')}</tbody></table>
+    <div class="tiny muted mt">派生目录：${esc(r.derived_dir)}</div>`;
+}
+
+async function addAssetModal(sid, ov) {
+  const cls = APP.onto.classes.find((c) => c.id === 'MediaAsset');
+  modal('挂载媒资', U.formHtml(cls.fields, { kind: 'audio', role: 'teacher_mic', origin: 'in_place', state: '已登记' }, 2), [
+    { label: '取消' },
+    {
+      label: '登记', primary: true, onClick: async () => {
+        const data = U.collect(document.getElementById('modal-body'), cls.fields);
+        data.session_id = sid;
+        try { await api.create('MediaAsset', data); toast('已登记'); viewSessionDetail({ sid }); }
+        catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
+}
+
+async function tabObjectives(body, sid, ov) {
+  const objs = ov.objectives || [];
+  body.innerHTML = `
+    <div class="panel"><div class="panel-h"><h2>目标与检查点</h2>
+      <span class="small muted">目标全部批准后，音频 A 才允许出点分（AX14）</span></div>
+      <div class="panel-b">
+        ${objs.length ? `<div class="tree">${objs.map((o) => `
+          <div class="node"><div class="t">
+            <b>${esc(o.code)}</b><span>${esc(o.text)}</span>
+            <span class="spacer"></span>
+            ${badge(o.approved ? '已批准' : '未批准', o.approved ? 'ok' : 'warn')}
+            <span class="tiny muted">权重 ${num(o.weight, 3)} · 页码 ${esc(o.pdf_pages || '—')}</span>
+            <button class="mini" data-approve="${o.id}" data-cur="${o.approved ? 1 : 0}">${o.approved ? '撤销批准' : '批准'}</button>
+          </div>
+          <div class="children">${(o.checkpoints || []).map((k) => `<div class="node"><div class="t">
+            <b>${esc(k.code)}</b><span class="small">${esc(k.criterion)}</span>
+            <span class="tiny muted">权重 ${num(k.weight, 3)}</span></div></div>`).join('') || '<div class="small muted">无检查点</div>'}</div>
+        </div>`).join('')}</div>` : '<div class="empty">还没有目标</div>'}
+      </div></div>`;
+  document.querySelectorAll('[data-approve]').forEach((b) => {
+    b.onclick = async () => {
+      await api.update('Objective', b.dataset.approve, { approved: b.dataset.cur !== '1' });
+      viewSessionDetail({ sid });
+    };
+  });
+}
+
+async function tabInputs(body, sid) {
+  const domain = APP.domain;
+  const [ready, saved] = await Promise.all([api.readiness(sid, domain), api.inputs(sid, null, domain)]);
+  const byInd = {};
+  (saved.rows || []).forEach((r) => { (byInd[r.indicator_code] = byInd[r.indicator_code] || {})[r.var] = r; });
+  const cards = ready.indicators.map((ind) => {
+    const vals = byInd[ind.code] || {};
+    const parts = ind.parts.length ? ind.parts : [];
+    const inputs = parts.map((p) => {
+      const cur = vals[p.var]?.value;
+      return `<div class="part-row">
+        <div><b>${esc(p.var)}</b> <span class="muted">${esc(p.label || '')}</span>
+          <span class="tiny muted">${esc(p.unit || '')} · w=${num(p.w, 2)}</span></div>
+        <div style="width:110px"><input type="number" step="any" data-var="${p.var}" data-ind="${ind.code}" value="${cur ?? ''}"></div>
+      </div>`;
+    }).join('');
+    const gateBoxes = (ind.gates || []).map((g) => `<label class="tiny" style="display:flex;gap:6px;align-items:flex-start;margin-top:4px">
+      <input type="checkbox" data-gate="${g.code}" data-ind="${ind.code}" style="width:auto;margin-top:3px">
+      <span>${esc(g.code)} ${esc(g.when)}</span></label>`).join('');
+    return `<div class="ind-card" id="ind-${esc(ind.code)}" data-code="${esc(ind.code)}">
+      <div class="top">
+        <div><span class="ind-code g${ind.group}">${esc(ind.code)}</span>
+          <span class="ind-name">${esc(ind.name)}</span></div>
+        <div class="right">${implBadge(ind.impl_state)}</div>
+      </div>
+      <div class="ind-w">权重 ${num(ind.weight, 2)} · ${esc(ind.type)} · ${esc(ind.state === 'auto' ? '可自动取数' : ind.state === 'ready' ? '已齐备' : ind.state === 'blocked' ? '需外部模型' : '待录入')}</div>
+      ${ind.state === 'blocked' ? `<div class="gate">${esc(ind.impl_reason || '')}</div>` : ''}
+      ${inputs ? `<div class="mt">${inputs}</div>` : '<div class="tiny muted mt">该项无子变量（核查项/单值指标）</div>'}
+      ${ind.missing && ind.missing.length ? `<div class="tiny muted mt">缺：${ind.missing.join('、')}</div>` : ''}
+      ${gateBoxes ? `<details class="mt"><summary class="tiny muted">门禁条件（勾选表示已确认触发）</summary>${gateBoxes}</details>` : ''}
+      <div class="row mt"><button class="mini" data-save="${ind.code}">保存</button></div>
+    </div>`;
+  }).join('');
+
+  body.innerHTML = `
+    <div class="panel mb"><div class="panel-b">
+      <div class="row">
+        <div class="chip ${domain === 'video' ? 'on' : ''}" id="d-video" style="cursor:pointer">视频域 · ${schemeLabel('video')}</div>
+        <div class="chip ${domain === 'audio' ? 'on' : ''}" id="d-audio" style="cursor:pointer">音频域 · ${schemeLabel('audio')}</div>
+        <span class="spacer"></span>
+        <span class="small muted">方案 ${esc(ready.scheme_version)} · 参数集 ${esc(ready.paramset_version)}
+          ${ready.paramset_frozen ? badge('已冻结', 'ok') : badge('未冻结', 'bad')}
+          ${ready.objective_approved ? badge('目标已批准', 'ok') : badge('目标未批准', 'warn')}</span>
+      </div>
+    </div></div>
+    <div class="panel mb"><div class="panel-b">
+      <div class="row">
+        <button class="primary" id="btn-eval">计算${domain === 'video' ? '视频' : '音频'}域评价</button>
+        <span class="small muted">计算会先取数、再过门禁、再折分，最后落库并给出覆盖率与短板。</span>
+      </div>
+      <div id="eval-log" class="mt"></div>
+    </div></div>
+    <div class="grid g2">${cards}</div>`;
+
+  document.getElementById('d-video').onclick = () => { APP.domain = 'video'; tabInputs(body, sid); };
+  document.getElementById('d-audio').onclick = () => { APP.domain = 'audio'; tabInputs(body, sid); };
+
+  document.querySelectorAll('[data-save]').forEach((btn) => {
+    btn.onclick = async () => {
+      const code = btn.dataset.save;
+      const values = {};
+      document.querySelectorAll(`input[data-ind="${code}"][data-var]`).forEach((i) => {
+        if (i.value !== '') values[i.dataset.var] = Number(i.value);
+      });
+      try {
+        await api.saveInputs(sid, { domain, indicator_code: code, values });
+        toast(`${code} 已保存 ${Object.keys(values).length} 个值`);
+        tabInputs(body, sid);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  document.querySelectorAll('input[data-gate]').forEach((cb) => {
+    cb.onchange = async () => {
+      await api.saveInput(sid, {
+        domain, indicator_code: cb.dataset.ind, var: 'gate:' + cb.dataset.gate,
+        value: cb.checked ? 1 : 0, source: 'manual', note: '门禁条件人工确认',
+      });
+    };
+  });
+
+  document.getElementById('btn-eval').onclick = async () => {
+    const log = document.getElementById('eval-log');
+    log.innerHTML = '<div class="small muted">计算中…</div>';
+    try {
+      const r = await api.evaluate(sid, domain);
+      const c = r.composite;
+      log.innerHTML = `<div class="panel" style="box-shadow:none">
+        <div class="panel-b">
+          <div class="row"><h3 style="margin:0">C = ${num(c.coverage_c, 3)}</h3>
+            <h3 style="margin:0">W = ${c.total_w === null || c.total_w === undefined ? '<span class="muted">空</span>' : wOrNull(c.total_w, 1)}</h3>${gradeBadge(c.grade)}</div>
+          <div class="small muted mt">${esc(c.grade_note || '')}</div>
+          ${list(c.short_board).length ? `<div class="mt">${list(c.short_board).map((x) => badge('短板 ' + x.rule, 'warn')).join(' ')}</div>` : ''}
+          ${c.missing?.length ? `<div class="mt">${c.missing.map((m) => `<div class="axiom warn"><b>${esc(m.code)}</b> ${esc(m.availability)}：${esc(m.reason || '')}</div>`).join('')}</div>` : ''}
+        </div></div>`;
+      APP.tab[sid] = 'results';
+      setTimeout(() => viewSessionDetail({ sid }), 900);
+    } catch (e) {
+      log.innerHTML = `<div class="axiom err">${esc(e.message)}</div>`;
+    }
+  };
+}
+
+async function tabResults(body, sid) {
+  const d = APP.domain;
+  const res = await api.results(sid, d);
+  const scheme = await api.indicators(d);
+  const weights = Object.fromEntries(scheme.scheme.indicators.map((i) => [i.code, i.weight]));
+  const ev = (res.evaluations || []).find((e) => e.domain === d);
+  const rows = (res.results || []).filter((r) => r.domain === d)
+    .sort((a, b) => (a.availability === 'scored' ? 0 : 1) - (b.availability === 'scored' ? 0 : 1));
+  const emptyN = rows.filter((r) => r.score === null || r.score === undefined).length;
+  const scoredN = rows.length - emptyN;
+  const emptyCell = '<span class="muted" title="证据不足，不出分">空</span>';
+  const total = ev ? `
+    <div class="panel mb"><div class="panel-b">
+      <div class="row">
+        <div><div class="k small muted">加权部分和 W</div><div style="font-size:30px;font-weight:650">${ev.total_w === null || ev.total_w === undefined ? emptyCell : wOrNull(ev.total_w, 1)}</div></div>
+        <div style="margin-left:26px"><div class="k small muted">覆盖率 C</div><div style="font-size:30px;font-weight:650">${num(ev.coverage_c, 3)}</div></div>
+        <div style="margin-left:26px"><div class="k small muted">等级</div><div style="font-size:22px;margin-top:4px">${gradeBadge(ev.grade)}</div></div>
+        <span class="spacer"></span>
+        <div class="row">
+          ${ev.status === '已发布' ? badge('已发布', 'ok') : ''}
+          <button id="btn-pub" class="primary mini">发布</button>
+          <button id="btn-wd" class="mini">撤回</button>
+        </div>
+      </div>
+      ${ev.total_w === null || ev.total_w === undefined ? '' : `<div class="mt">${scoreBar(ev.total_w)}</div>`}
+      <div class="small muted mt">${esc(ev.conclusion || '')}</div>
+      <div class="small mt">可计算 <b>${scoredN}</b> 项 · 为空（证据不足）<b>${emptyN}</b> 项</div>
+      ${ev.interval_l !== null && ev.interval_l !== undefined ? `<div class="small muted">总分区间 [${num(ev.interval_l, 1)}, ${num(ev.interval_u, 1)}]</div>` : ''}
+      ${list(ev.short_board).length ? `<div class="mt">${list(ev.short_board).map((x) => `<div class="axiom warn">${esc(x.rule)} → ${esc(x.effect)}</div>`).join('')}</div>` : ''}
+    </div></div>` : '<div class="panel mb"><div class="panel-b muted">该域尚未计算</div></div>';
+
+  body.innerHTML = total + `
+    <div class="panel"><div class="panel-h"><h2>分项结果</h2>
+      <span class="small muted">${d === 'video' ? '视频域' : '音频域'} · 方案 ${esc(scheme.scheme.scheme_version)}</span></div>
+      <div class="panel-b tight">${table([
+    { title: '编号', render: (r) => `<b>${esc(r.indicator_code)}</b><div class="tiny muted">w=${num(weights[r.indicator_code], 2)}</div>` },
+    { title: '可用性', render: (r) => avaBadge(r.availability) },
+    { title: '原始量', render: (r) => (r.raw_value === null ? '—' : num(r.raw_value, 3)) },
+    { title: '分项分', cls: 'num', render: (r) => (r.score === null || r.score === undefined ? emptyCell : `<b>${num(r.score, 1)}</b>`) },
+    { title: '区间', render: (r) => (r.interval_l === null ? '—' : `[${num(r.interval_l, 1)}, ${num(r.interval_u, 1)}]`) },
+    { title: '门禁', render: (r) => badge(r.gate_state, r.gate_state === 'pass' ? 'ok' : r.gate_state === 'blocked' ? 'bad' : 'warn') },
+    { title: '说明', render: (r) => `<span class="small">${esc(r.comment || r.empty_reason || r.coverage_note || '')}</span>` },
+    { title: '', render: (r) => `<button class="mini" data-detail="${r.indicator_code}">明细</button>` },
+  ], rows, { empty: '尚未计算' })}</div></div>`;
+
+  const pub = document.getElementById('btn-pub');
+  if (pub) pub.onclick = async () => {
+    try { await api.publish(sid, d); toast('已发布'); viewSessionDetail({ sid }); }
+    catch (e) { toast(e.message, true); }
+  };
+  const wd = document.getElementById('btn-wd');
+  if (wd) wd.onclick = async () => {
+    try { await api.withdraw(sid, d); toast('已撤回'); viewSessionDetail({ sid }); }
+    catch (e) { toast(e.message, true); }
+  };
+  document.querySelectorAll('[data-detail]').forEach((b) => {
+    b.onclick = () => {
+      const r = rows.find((x) => x.indicator_code === b.dataset.detail);
+      modal(`${r.indicator_code} 明细`, `<div class="pre"><code>${esc(JSON.stringify(r.detail || {}, null, 1))}</code></div>
+        ${r.empty_reason ? `<div class="axiom warn">${esc(r.empty_reason)}</div>` : ''}`);
+    };
+  });
+}
+
+async function tabManifest(body, sid) {
+  const [m, cs] = await Promise.all([api.manifest(sid), api.cloudStatus()]);
+  const tasks = await api.cloudTasks(sid);
+  const stateKind = (s) => ({ 已回填: 'ok', 待上云: 'info', 未配置: 'warn', 已取消: 'gray', 失败: 'bad' }[s] || 'gray');
+  body.innerHTML = `
+    <div class="panel"><div class="panel-h"><h2>上云清单</h2>
+      ${m.ready ? badge('可以上云', 'ok') : badge('仍有缺项', 'warn')}</div>
+      <div class="panel-b">
+        <p class="small muted">清单的作用不是判断能不能传，而是传之前缺什么。缺项一律如实标出，不静默通过。</p>
+        ${table([
+    { title: '项目', key: 'item' },
+    { title: '状态', render: (r) => badge(r.state, r.state === 'ok' ? 'ok' : r.state === 'warn' ? 'warn' : r.state === 'skip' ? 'gray' : 'bad') },
+    { title: '说明', render: (r) => `<span class="small">${esc(r.detail || '')}</span>` },
+    { title: '缺什么', render: (r) => `<span class="small muted">${esc(r.blocked_by || '')}</span>` },
+  ], m.items)}
+      </div></div>
+    <div class="panel mt"><div class="panel-h"><h2>上云任务</h2>
+      ${cs.configured ? badge('已配置：' + (cs.provider || '云端'), 'ok') : badge('未配置云端地址', 'warn')}</div>
+      <div class="panel-b">
+        <div class="small muted">${esc(cs.reason || '已配置云端，可提交任务。')}</div>
+        <div class="tiny muted mt">发送器现状：只有「课堂语音转写」接了 Paraformer
+          （${esc((cs.sender || {}).provider || '—')}，${esc(U.asrMode(cs.sender || {}))}）；
+          其余模块仍是登记态，不发请求。</div>
+        <div class="row mt">
+          ${cs.modules.map((mo) => `<button class="mini" data-cloud="${esc(mo.code)}"
+            title="${esc(mo.why_cloud)}">提交「${esc(mo.name)}」</button>`).join('')}
+          <button class="mini" id="btn-payload">预览载荷</button>
+        </div>
+        <div id="cloud-log" class="mt"></div>
+        <div class="mt">${(tasks.rows || []).length ? `<table class="tbl compact"><thead><tr>
+          <th>任务</th><th>模块</th><th>状态</th><th>文件</th><th>建立时间</th><th></th></tr></thead><tbody>
+          ${tasks.rows.map((t) => `<tr><td class="mono tiny">${esc(t.id)}</td><td>${esc(t.module_name || t.module)}</td>
+            <td>${badge(t.state, stateKind(t.state))}</td>
+            <td class="num">${(t.payload?.inputs || []).reduce((n, i) => n + (i.artifacts || []).length, 0)}</td>
+            <td class="tiny">${esc(t.created_at || '')}</td>
+            <td>${(t.module === 'asr' && (t.state === '待上云' || t.state === '失败'))
+              ? `<button class="mini" data-send="${esc(t.id)}">发送</button> ` : ''}<button class="mini" data-task="${esc(t.id)}">看载荷</button></td></tr>`).join('')}
+          </tbody></table>` : '<div class="small muted">这个场次还没有上云任务。</div>'}</div>
+        <div class="row mt"><button class="mini" id="btn-cloud-rules">规则与候选模型</button></div>
+      </div></div>`;
+  const log = document.getElementById('cloud-log');
+  document.querySelectorAll('[data-cloud]').forEach((b) => {
+    b.onclick = async () => {
+      const mod = b.dataset.cloud;
+      log.innerHTML = '<div class="small muted">构造载荷中…</div>';
+      try {
+        // asr 一路音频一条任务：双轨场次（领夹 + 全向）各自转写、各自回填，
+        // 角色先验靠机位角色（teacher_mic / room_mic），不靠把两路混成一条。
+        let targets = [null];
+        if (mod === 'asr') {
+          const ov = await api.get(`/api/sessions/${sid}/overview`);
+          const av = (ov.assets || []).filter((a) => a.kind === 'audio' || a.kind === 'video');
+          if (av.length) targets = av;
+        }
+        const made = [];
+        for (const a of targets) {
+          made.push(await api.cloudCreate({ session_id: sid, domain: APP.domain, module: mod,
+                                            asset_id: a ? a.id : undefined }));
+        }
+        log.innerHTML = made.map((t, i) => `<div class="axiom ${t.state === '未配置' ? 'warn' : ''}">
+            已登记任务 <b>${esc(t.id)}</b>（${esc(t.module_name)}${targets[i] ? ' · ' + esc(targets[i].asset_code || '') : ''}）
+            · 状态 ${esc(t.state)}。</div>`).join('')
+          + (made.length > 1 ? '<div class="small muted">双轨：每路音频各一条任务；领夹轨整轨判教师、全向轨整轨判学员。</div>' : '')
+          + (made.some((t) => t.state === '未配置')
+            ? '<div class="small muted">未配置 ONTO_CLOUD_BASE/KEY，未发出任何请求——这是如实状态，不是失败。</div>' : '');
+        toast('任务已登记：' + made[0].state, made[0].state === '未配置');
+        setTimeout(() => tabManifest(body, sid), 600);
+      } catch (e) {
+        log.innerHTML = `<div class="axiom err">${esc(e.message)}</div>
+          ${e.detail?.blocked_by ? `<div class="small muted">缺：${esc(e.detail.blocked_by.join('；'))}</div>` : ''}`;
+      }
+    };
+  });
+  const bp = document.getElementById('btn-payload');
+  if (bp) bp.onclick = async () => {
+    try {
+      const p = await api.cloudPayload(sid, 'asr', APP.domain);
+      log.innerHTML = `<div class="pre"><code>${esc(JSON.stringify(p, null, 1))}</code></div>`;
+    } catch (e) {
+      log.innerHTML = `<div class="axiom warn">${esc(e.message)}</div>
+        ${e.detail?.blocked_by ? `<div class="small muted">缺：${esc(e.detail.blocked_by.join('；'))}</div>` : ''}`;
+    }
+  };
+  document.querySelectorAll('[data-send]').forEach((b) => {
+    b.onclick = async () => {
+      const tid = b.dataset.send;
+      b.disabled = true;
+      b.textContent = '识别中…';
+      log.innerHTML = `<div class="axiom">已提交 <b>${esc(tid)}</b>：正在按 5 分钟切片并逐片调用 Paraformer。
+        <div class="small muted">90 分钟音频约 18 片，每片数秒到数十秒；本页可以切走，回来刷新即可看结果。</div></div>`;
+      try {
+        const t = await api.cloudSend(tid);
+        const a = t.applied || {};
+        log.innerHTML = t.state === '已回填'
+          ? `<div class="axiom ok">识别完成：<b>${esc(tid)}</b> → 候选转写 ${esc(a.segments ?? '?')} 句 /
+               ${esc(a.word_count ?? '?')} 字，已挂到 ${esc(a.asset || '')}。
+             <div class="small muted">角色来源 ${esc((a.roles || {}).source || '—')}；时码覆盖
+               ${esc(Math.round(((a.coverage || {}).ratio || 0) * 100))}%。
+               候选不参与计分，请到「证据与复核」核对后才可用。</div>
+             ${(a.warnings || []).map((w) => `<div class="tiny muted">· ${esc(w)}</div>`).join('')}</div>`
+          : `<div class="axiom err">发送失败：${esc(t.error || t.state)}</div>`;
+        toast(t.state === '已回填' ? '识别完成，已生成候选转写' : '识别失败', t.state !== '已回填');
+        setTimeout(() => tabManifest(body, sid), 900);
+      } catch (e) {
+        log.innerHTML = `<div class="axiom err">${esc(e.message)}</div>
+          ${e.detail && e.detail.state ? `<div class="small muted">任务状态：${esc(e.detail.state)}</div>` : ''}`;
+        b.disabled = false;
+        b.textContent = '发送';
+      }
+    };
+  });
+  document.querySelectorAll('[data-task]').forEach((b) => {
+    b.onclick = async () => {
+      const t = await api.get('/api/cloud/tasks/' + b.dataset.task);
+      modal('上云任务 ' + t.id, `<div class="small">状态 <b>${esc(t.state)}</b> · ${esc(t.module_name)}</div>
+        <div class="pre"><code>${esc(JSON.stringify(t.payload, null, 1))}</code></div>
+        ${(t.log || []).map((l) => `<div class="tiny muted">${esc(l.at)} ${esc(l.msg)}</div>`).join('')}`);
+    };
+  });
+  const rules = document.getElementById('btn-cloud-rules');
+  if (rules) rules.onclick = () => modal('上云规则与候选模型', `
+    ${(cs.rules || []).map((r) => `<div class="axiom">${esc(r)}</div>`).join('')}
+    ${(cs.modules || []).map((mo) => `<div class="mt"><b>${esc(mo.name)}</b>
+      <div class="small muted">${esc(mo.why_cloud)}</div>
+      ${(mo.candidates || []).map((c) => `<div class="tiny">· ${esc(c.name)}（${esc(c.type)}）${c.note ? '：' + esc(c.note) : ''}</div>`).join('')}
+      <div class="tiny muted">接收：${(mo.accepts || []).map(esc).join('、')}</div></div>`).join('')}`);
+}
+
+async function tabReview(body, sid, ov) {
+  const rows = ov.reviews || [];
+  let trs = { rows: [] };
+  try { trs = await api.transcripts(sid); } catch (e) { /* 旧数据 */ }
+  const trRows = (trs.rows || []).map((t) => `<tr>
+    <td>${esc(t.asset_code || '')}<div class="tiny muted mono">${esc(t.transcript_code || '')}</div></td>
+    <td>${esc(t.source || '')}</td>
+    <td class="num">${esc(t.word_count ?? '—')}</td>
+    <td class="num">${esc(t.utterances ?? '—')}</td>
+    <td>${badge(t.state, t.state === '已核对' ? 'ok' : t.state === '已冻结' ? 'info' : 'warn')}</td>
+    <td>${t.state === '候选' ? `<button class="mini" data-chk="${t.id}">核对通过</button>` : '—'}</td></tr>`).join('');
+  body.innerHTML = `
+    <div class="panel mb"><div class="panel-h"><h2>转写核对</h2>
+      <span class="small muted">候选（含云端 ASR 回填）不参与计分，核对后才可用</span></div>
+      <div class="panel-b tight">${trs.rows && trs.rows.length ? `<table class="tbl compact"><thead><tr>
+        <th>资产/转写</th><th>来源</th><th class="num">字数</th><th class="num">句数</th><th>状态</th><th>操作</th>
+      </tr></thead><tbody>${trRows}</tbody></table>` : '<div class="empty">尚未导入或回填转写</div>'}</div></div>
+    <div class="grid g2">
+      <div class="panel"><div class="panel-h"><h2>复核记录</h2></div>
+        <div class="panel-b tight">${table([
+    { title: '指标', key: 'indicator_code' },
+    { title: '角色', render: (r) => badge(r.role, r.role === '复核' ? 'info' : 'gray') },
+    { title: '复核人', key: 'reviewer' },
+    { title: '结论', key: 'verdict' },
+    { title: '意见', render: (r) => `<span class="small">${esc(r.note || '')}</span>` },
+  ], rows, { empty: '尚无复核记录' })}</div>
+        <div class="panel-b">
+          <p class="small muted">初评与复核必须分离（AX10）。同一人提交复核会被拒绝。</p>
+          <div class="grid g3">
+            <input id="rv-ind" placeholder="指标编号，如 A">
+            <select id="rv-role"><option>复核</option><option>裁定</option></select>
+            <input id="rv-name" placeholder="复核人">
+          </div>
+          <div class="row mt"><input id="rv-note" placeholder="意见"><button class="primary" id="rv-submit">提交</button></div>
+        </div></div>
+      <div class="panel"><div class="panel-h"><h2>证据片段</h2><span class="small muted">${ov.evidence || 0} 条</span></div>
+        <div class="panel-b">
+          <p class="small muted">等级判定必须落到带时码的证据上；证据必须能溯源到媒资（AX07/AX08）。
+          没有证据的判定只能记「待复核」。</p>
+          <div data-evidence-list class="small muted">在「数据建档 → Evidence」中登记，或用下方快捷登记。</div>
+          <div class="hr"></div>
+          <div class="grid g3">
+            <input id="ev-code" placeholder="证据编号 E01">
+            <input id="ev-start" placeholder="起始秒">
+            <input id="ev-end" placeholder="结束秒">
+          </div>
+          <div class="grid g3 mt">
+            <select id="ev-kind"><option>audio_clip</option><option>frame</option><option>ocr</option><option>slide</option><option>transcript_span</option></select>
+            <select id="ev-target"><option>objective</option><option>checkpoint</option><option>indicator</option></select>
+            <select id="ev-asset">${(ov.assets || []).map((a) => `<option value="${a.id}">${esc(a.asset_code)}</option>`).join('')}</select>
+          </div>
+          <div class="row mt"><input id="ev-note" placeholder="判据/说明"><button id="ev-submit">登记证据</button></div>
+        </div></div>
+    </div>`;
+  document.querySelectorAll('[data-chk]').forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await api.checkTranscript(sid, b.dataset.chk, '已核对');
+        toast('已核对：该转写可参与计分');
+        viewSessionDetail({ sid });
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  document.getElementById('rv-submit').onclick = async () => {
+    try {
+      await api.review(sid, {
+        indicator_code: document.getElementById('rv-ind').value.trim(),
+        role: document.getElementById('rv-role').value,
+        reviewer: document.getElementById('rv-name').value.trim() || '评审员',
+        note: document.getElementById('rv-note').value,
+      });
+      toast('复核已记录'); viewSessionDetail({ sid });
+    } catch (e) { toast(e.message, true); }
+  };
+  document.getElementById('ev-submit').onclick = async () => {
+    const aid = document.getElementById('ev-asset').value;
+    if (!aid) return toast('先挂载媒资', true);
+    try {
+      await api.create('Evidence', {
+        session_id: sid, derivedFrom: aid,
+        evidence_code: document.getElementById('ev-code').value.trim() || ('E' + Date.now() % 1000),
+        start_s: Number(document.getElementById('ev-start').value || 0),
+        end_s: Number(document.getElementById('ev-end').value || 1),
+        kind: document.getElementById('ev-kind').value,
+        target_kind: document.getElementById('ev-target').value,
+        note: document.getElementById('ev-note').value,
+        verdict: 'pending',
+      });
+      toast('证据已登记'); viewSessionDetail({ sid });
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
+// ---------------- 评价执行 ----------------
+const AVAIL_TEXT = { scored: '已计分', interval: '仅区间', not_observed: '未观测', pending_review: '待复核', not_applicable: '不适用', zero_denominator: '分母为零' };
+// 原始量单位：库里存的是规范化记号（ratio），界面上给人看的是中文
+const UNIT_TEXT = { ratio: '比值', ratio_pct: '比例', count: '次', s: '秒', score: '分', ratio_interval: '比值' };
+
+// 逐项结果表：每一行都给出这一项自己的评价（后端 verdict 生成的中文说明），
+// 而不是只有一行 C/W 汇总——汇总只说明"出了多少分"，说不清"哪一项拖了后腿"。
+function evalBreakdown(sid, domain, comp, results, note) {
+  const field = domain === 'audio' ? 'P' : 'W';
+  // 0 权重的核查项（C1）不参与覆盖率：把它算进"缺测"会让人以为少算了一项分，
+  // 实际它本来就不进 P/W。所以分母只数计分项。
+  const weighted = results.filter((r) => Number(r.weight || 0) > 0);
+  const scored = weighted.filter((r) => r.availability === 'scored');
+  const missing = weighted.filter((r) => r.availability !== 'scored');
+  const audits = results.filter((r) => !Number(r.weight || 0));
+  // 从库里读回来时没有 complete 字段（库只存 coverage/total/grade），按覆盖率推回来，
+  // 否则重开页面会把"完整音频分"显示成"部分和"。
+  const complete = comp.complete === undefined || comp.complete === null
+    ? Number(comp.coverage_c || 0) >= 0.9995 : !!comp.complete;
+  const body = results.map((r) => {
+    const w = r.weight === null || r.weight === undefined ? null : Number(r.weight);
+    const s = r.score === null || r.score === undefined ? null : Number(r.score);
+    const contrib = w !== null && s !== null ? (w * s).toFixed(1) : '—';
+    return `<tr>
+      <td><b>${esc(r.indicator_code)}</b><div class="tiny muted">${esc(r.name || '')}</div></td>
+      <td class="num">${w === null ? '—' : num(w, 2)}</td>
+      <td>${r.raw_value === null || r.raw_value === undefined
+    ? '<span class="muted">—</span>'
+    : `<span class="mono">${esc(String(r.raw_value).slice(0, 14))}</span>${r.raw_unit ? `<span class="tiny muted"> ${esc(UNIT_TEXT[r.raw_unit] || r.raw_unit)}</span>` : ''}`}</td>
+      <td>${badge(AVAIL_TEXT[r.availability] || r.availability, r.availability === 'scored' ? 'ok' : r.availability === 'interval' ? 'info' : 'gray')}</td>
+      <td class="num">${s === null ? '<span class="muted">—</span>' : `<b>${num(s, 1)}</b>`}</td>
+      <td class="num">${r.interval_l === null || r.interval_l === undefined ? '—' : `[${num(r.interval_l, 1)}, ${num(r.interval_u, 1)}]`}</td>
+      <td class="num">${contrib}</td>
+      <td class="eval-comment">${esc(r.comment || r.empty_reason || '')}</td>
+      <td><a class="mini btn" href="#/sessions/${sid}?tab=inputs&d=${domain}&ind=${encodeURIComponent(r.indicator_code)}"
+        title="${s === null ? '去这一项的录入卡补值' : '查看这一项的录入'}">${s === null ? '去录入' : '看录入'}</a></td>
+    </tr>`;
+  }).join('');
+  const shorts = (comp.short_board || []).map((x) => `<div class="axiom warn">短板：${esc(x.rule)} → ${esc(x.effect)}${x.note ? `（${esc(x.note)}）` : ''}</div>`).join('');
+  return `<div class="panel mt">
+    <div class="panel-h"><h2>${domain === 'video' ? '视频' : '音频'}域逐项评价</h2>
+      <span class="small muted">${esc(note || '')}</span></div>
+    <div class="panel-b">
+      <div class="grid g4 mb">
+        <div class="stat"><div class="k">覆盖率 C</div><div class="v">${c3(comp.coverage_c)}</div>
+          <div class="s">可算项权重合计 / 全部计分权重</div></div>
+        <div class="stat"><div class="k">加权部分和 ${field}</div><div class="v">${wOrNull(comp.total_w, 1)}</div>
+          <div class="s">${comp.total_w === null || comp.total_w === undefined ? '没有任何一项具备可算证据'
+    : (complete ? '计分项齐全，即完整分（满分 100）' : `满分 ${num(100 * (comp.coverage_c || 0), 1)}（100×C，权重不重标）`)}</div></div>
+        <div class="stat"><div class="k">等级</div><div class="v">${comp.grade ? esc(comp.grade) : '无等级'}</div>
+          <div class="s">${comp.grade ? '按方案等级线判定' : '只报分项与 ' + field}</div></div>
+        <div class="stat"><div class="k">可算 / 缺测</div><div class="v">${scored.length} / ${missing.length}</div>
+          <div class="s">计分项共 ${weighted.length} 项${audits.length ? ` · 另 ${audits.length} 项独立核查` : ''}</div></div>
+      </div>
+      ${comp.grade_note || comp.conclusion ? `<div class="axiom">${esc(comp.grade_note || comp.conclusion)}</div>` : ''}
+      ${shorts}
+      <div class="panel-b tight mt eval-wrap">
+        <table class="tbl compact eval-tbl"><thead><tr>
+          <th>指标</th><th class="num">权重</th><th>原始量</th><th>可用性</th>
+          <th class="num">分项分</th><th class="num">区间</th><th class="num">贡献</th>
+          <th>这一项的具体评价</th><th></th></tr></thead><tbody>${body}</tbody></table>
+      </div>
+    </div></div>`;
+}
+
+async function viewEvaluate() {
+  const list = await api.sessions('limit=50');
+  const sid = APP.evalSid || (list.rows[0] && list.rows[0].id);
+  APP.evalSid = sid;
+  if (!sid) { $view().innerHTML = '<div class="empty">还没有场次</div>'; return; }
+  const rows = list.rows.map((s) => `<tr class="${s.id === sid ? 'sel' : ''}" style="cursor:pointer" data-pick="${s.id}">
+    <td class="nw"><b>${esc(s.session_code)}</b></td><td class="small">${esc(s.title || '')}</td>
+    <td class="nw">${esc(String(s.session_date || '').slice(0, 10))}</td>
+    <td>${(s.evaluations || []).map((e) => `<span class="chip">${e.domain === 'video' ? '视' : '音'} ${wOrNull(e.total_w, 1)}</span>`).join(' ') || '<span class="muted">—</span>'}</td>
+  </tr>`).join('');
+  const ready = await api.readiness(sid, APP.domain);
+  // 只数计分项：C1 这类 0 权重核查项本来就不进 P/W，算进「可算」会虚高
+  const stat = (st) => ready.indicators.filter((i) => Number(i.weight || 0) > 0 && i.state === st).length;
+  // 就绪度每一行都能点：待录入 / 不可用 直接进那一项的录入卡（不再让人自己在长列表里找）
+  const gotoInd = (i) => {
+    const st = i.state === 'ready' ? ['已齐备', 'ok'] : i.state === 'auto' ? ['可自动', 'info']
+      : i.state === 'blocked' ? ['不可用', 'bad'] : ['待录入', 'warn'];
+    return `<a class="row-go" href="#/sessions/${sid}?tab=inputs&d=${APP.domain}&ind=${encodeURIComponent(i.code)}"
+      title="${st[0]}：打开 ${i.code} 的录入卡">${implBadge(i.impl_state)} ${badge(st[0], st[1])}</a>`;
+  };
+  $view().innerHTML = `
+    <div class="grid g2">
+      <div class="panel"><div class="panel-h"><h2>选择场次</h2></div>
+        <div class="panel-b tight"><table class="tbl"><thead><tr><th>场次号</th><th>标题</th><th>日期</th><th>已有评价</th></tr></thead>
+        <tbody>${rows}</tbody></table></div></div>
+      <div class="panel"><div class="panel-h"><h2>就绪度</h2>
+        <span class="small muted">${esc(ready.scheme_version)}</span></div>
+        <div class="panel-b">
+          <div class="grid g2">
+            <div class="stat"><div class="k">可算</div><div class="v">${stat('ready') + stat('auto')}</div><div class="s">已齐备或可自动取数</div></div>
+            <div class="stat"><div class="k">待录入</div><div class="v">${stat('need_input')}</div><div class="s">缺子变量，需人工判定</div></div>
+            <div class="stat"><div class="k">需外部模型</div><div class="v">${stat('blocked')}</div><div class="s">如实标不适用，不编数值</div></div>
+            <div class="stat"><div class="k">参数集</div><div class="v">${ready.paramset_frozen ? '冻结' : '未冻结'}</div><div class="s">${esc(ready.paramset_version)}</div></div>
+          </div>
+          <div class="row mt">
+            <div class="chip ${APP.domain === 'video' ? 'on' : ''}" id="ev-video" style="cursor:pointer">视频域</div>
+            <div class="chip ${APP.domain === 'audio' ? 'on' : ''}" id="ev-audio" style="cursor:pointer">音频域</div>
+            <span class="spacer"></span>
+            <span class="tiny muted">点右侧任一状态可直达该指标的录入窗口</span>
+          </div>
+          <div class="mt">${ready.indicators.map((i) => `<div class="row" style="justify-content:space-between;border-bottom:1px solid var(--line-2);padding:5px 0">
+            <div><b>${esc(i.code)}</b> <span class="small">${esc(i.name)}</span></div>
+            <div>${gotoInd(i)}</div>
+          </div>`).join('')}</div>
+          <div class="row mt"><button class="primary" id="ev-run">计算${APP.domain === 'video' ? '视频' : '音频'}域评价</button></div>
+        </div></div>
+    </div>
+    <div id="ev-out"></div>`;
+  document.querySelectorAll('[data-pick]').forEach((tr) => {
+    tr.onclick = () => { APP.evalSid = tr.dataset.pick; viewEvaluate(); };
+  });
+  document.getElementById('ev-video').onclick = () => { APP.domain = 'video'; viewEvaluate(); };
+  document.getElementById('ev-audio').onclick = () => { APP.domain = 'audio'; viewEvaluate(); };
+  // 打开页面就把上一次算出来的逐项结果摆出来，不用为了看一眼再点一次"计算"
+  const stored = await api.results(sid, APP.domain).catch(() => null);
+  const ev = ((stored && stored.evaluations) || []).find((x) => x.domain === APP.domain);
+  if (stored && stored.results && stored.results.length) {
+    document.getElementById('ev-out').innerHTML = evalBreakdown(sid, APP.domain, {
+      coverage_c: ev ? ev.coverage_c : null, total_w: ev ? ev.total_w : null,
+      grade: ev ? ev.grade : null, grade_note: ev ? ev.conclusion : null, short_board: [],
+    }, stored.results, `上次计算的结果（${ev && ev.status ? ev.status : '草稿'}）· 重算会覆盖`);
+  } else {
+    document.getElementById('ev-out').innerHTML = `<div class="panel mt"><div class="panel-b small muted">
+      该场次${APP.domain === 'video' ? '视频' : '音频'}域还没算过：补齐标「待录入」的项后点上面的「计算」，
+      结果会在这里逐项列出每一项的实测值、折分与评价。</div></div>`;
+  }
+  document.getElementById('ev-run').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const r = await api.evaluate(sid, APP.domain);
+      document.getElementById('ev-out').innerHTML = evalBreakdown(sid, APP.domain, r.composite, r.results, '刚刚算完 · 草稿待发布');
+      toast('计算完成');
+      document.getElementById('ev-out').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    } catch (err) {
+      document.getElementById('ev-out').innerHTML = `<div class="panel mt"><div class="panel-b">
+        <div class="axiom err">${esc(err.message)}</div></div></div>`;
+      toast(err.message, true);
+    } finally { btn.disabled = false; }
+  };
+}
+
+// ---------------- 本体 ----------------
+async function viewOntology() {
+  const o = APP.onto || await api.ontology();
+  $view().innerHTML = `
+    <div class="grid g4 mb">
+      ${[['类', o.summary.counts.classes], ['关系', o.summary.counts.relations], ['公理', o.summary.counts.axioms],
+      ['受控动作', o.summary.counts.actions]].map(([k, v]) => `<div class="panel stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('')}
+    </div>
+    <div class="split">
+      <div class="panel"><div class="panel-h"><h2>概念</h2></div>
+        <div class="panel-b tight list-nav">
+          ${o.classes.map((c) => `<a href="#/ontology/${c.id}">${esc(c.label)} <span class="tiny muted">${esc(c.id)}</span>
+            <span class="spacer"></span><span class="tiny muted">${c.field_count}</span></a>`).join('')}
+          ${(o.virtual || []).map((c) => `<a href="#/indicators" class="muted">${esc(c.label)} <span class="tiny">虚拟类</span></a>`).join('')}
+        </div></div>
+      <div>
+        <div class="panel"><div class="panel-h"><h2>受控动作</h2></div>
+          <div class="panel-b tight">${table([
+    { title: '动作', render: (r) => `<b>${esc(r.label)}</b><div class="tiny muted mono">${esc(r.id)}</div>` },
+    { title: '前置条件', render: (r) => `<span class="small">${(r.pre || []).map(esc).join('；')}</span>` },
+    { title: '后置', render: (r) => `<span class="small muted">${(r.post || []).map(esc).join('；')}</span>` },
+  ], o.actions || [])}</div></div>
+      </div>
+    </div>`;
+}
+
+async function viewOntologyClass(params) {
+  const d = await api.ontoClass(params.cid);
+  const c = d.class;
+  let g = null;
+  try {
+    const inst = await api.entities(c.id, 'limit=1');
+    if (inst.rows && inst.rows[0]) g = await api.graph(c.id, inst.rows[0].id, 1);
+  } catch (e) { /* 空类 */ }
+  $view().innerHTML = `
+    <div class="panel mb"><div class="panel-b">
+      <h1>${esc(c.label)} <span class="small muted mono">${esc(c.id)}</span></h1>
+      <div class="small muted">${esc(c.comment || '')}</div>
+      <div class="row mt">${badge('表 ' + d.table, 'info')}${badge('实例 ' + d.count, 'gray')}
+        ${c.parent ? badge('父类 ' + c.parent, 'gray') : badge('顶层类', 'gray')}</div>
+    </div></div>
+    <div class="grid g2">
+      <div class="panel"><div class="panel-h"><h2>数据属性</h2></div>
+        <div class="panel-b tight">${table([
+    { title: '字段', render: (r) => `<b>${esc(r.label)}</b><div class="tiny mono muted">${esc(r.id)} → ${esc(r.id.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase()).replace(/^_/, ''))}</div>` },
+    { title: '类型', render: (r) => esc(r.type) + (r.max ? `(${r.max})` : '') + (r.options ? `：${r.options.join('/')}` : '') },
+    { title: '约束', render: (r) => [r.required ? badge('必填', 'warn') : '', r.unique ? badge('唯一', 'info') : '',
+      r.default !== undefined && r.default !== null ? badge('默认 ' + r.default, 'gray') : ''].join(' ') },
+  ], c.fields || [])}</div></div>
+      <div class="panel"><div class="panel-h"><h2>关系</h2></div>
+        <div class="panel-b tight">
+          ${table([
+    { title: '关系', render: (r) => `<b>${esc(r.label)}</b><div class="tiny mono muted">${esc(r.id)}</div>` },
+    { title: '方向', render: (r) => `${esc(r.domain)} → ${esc(r.range)}` },
+    { title: '基数', render: (r) => badge(r.cardinality, 'gray') },
+  ], [...(d.relations_out || []), ...(d.relations_in || [])], { empty: '无' })}
+          <div class="panel-b">
+            <div class="small muted">落地列：</div>
+            ${(d.stored || []).map((s) => `<div class="tiny mono">${esc(s.column)} ← ${esc(s.relation)} (${esc(s.target)})</div>`).join('') || '<div class="tiny muted">无</div>'}
+          </div></div></div>
+    </div>
+    ${g ? `<div class="panel mt"><div class="panel-h"><h2>实例子图</h2><span class="small muted">取自第一条实例，跳数 1</span></div>
+      <div class="panel-b">${g.nodes.map((n) => `<div class="row" style="padding:4px 0;border-bottom:1px solid var(--line-2)">
+        ${badge(n.label, 'gray')} <span class="small mono">${esc(n.key)}</span></div>`).join('')}
+        <div class="mt small muted">边 ${g.edges.length} 条：${g.edges.slice(0, 12).map((e) => `${esc(e.predicate)}`).join('、')}</div>
+      </div></div>` : ''}`;
+}
+
+// 方案里"几项计分 + 几项核查"要说清：音频 8 项里 C1 权重为 0，
+// 只写"8 项"会让人以为有 8 项还要折分。
+function cntLabel(sch) {
+  const ind = (sch && sch.indicators) || [];
+  const scored = ind.filter((i) => Number(i.weight || 0) > 0).length;
+  const check = ind.length - scored;
+  return check ? `${scored} 项计分 + ${check} 核查` : `${scored} 项`;
+}
+function schemeLabel(d) {
+  const sc = APP.onto?.schemes?.[d] || {};
+  const scored = sc.scored_count || 0;
+  const check = sc.check_count || 0;
+  return check ? `${scored} 项计分 + ${check} 核查` : `${scored} 项`;
+}
+
+// ---------------- 指标体系 ----------------
+async function viewIndicators() {
+  const all = await api.indicators();
+  const d = APP.indDomain || 'video';
+  const s = all.schemes[d];
+  const groups = s.groups || [];
+  const cards = s.indicators.map((i) => {
+    const parts = (i.parts || []).map((p) => `<div class="part-row">
+      <div><b>${esc(p.var)}</b> ${esc(p.label || '')}</div>
+      <div class="tiny muted">${esc(p.unit || '')} · w=${num(p.w, 2)} · ${esc(p.scale?.type || '')}</div></div>`).join('');
+    // 长公式按 \quad / \qquad 拆成多行：一行一个等式，避免在窄卡片里被横向裁掉
+    const texs = [i.formula_tex, i.formula_tex_2].filter(Boolean)
+      .flatMap((t) => t.split(/\s*\\(?:q?quad)\s*/).filter(Boolean));
+    const fm = texs.length
+      ? `<div class="formula-wrap">${texs.map((t, k) => formulaHtml(t, { display: true, plain: k === 0 ? (i.formula || t) : t })).join('')}
+          <button class="mini ghost copy-tex" data-tex="${esc(texs.join('\n'))}"
+            title="复制 LaTeX 源，可直接粘进 MathType / Word 公式编辑器">复制 LaTeX</button></div>`
+      : (i.formula ? `<code class="formula-raw">${esc(i.formula)}</code>` : '');
+    return `<div class="ind-card">
+      <div class="top"><div><span class="ind-code g${i.group}">${esc(i.code)}</span>
+        <span class="ind-name">${esc(i.name)}</span></div>
+        <div>${badge(num(i.weight, 2) + ' 权重', 'info')}</div></div>
+      <div class="tiny muted">${esc(i.type)} · ${esc(i.implementation || i.impl?.state || '')}</div>
+      <div class="small mt">${esc(i.definition || '')}</div>
+      ${parts ? `<div class="mt">${parts}</div>` : ''}
+      ${fm ? `<div class="mt">${fm}</div>` : ''}
+      ${(i.gates || []).length ? `<div class="gate">门禁 ${(i.gates || []).length} 条：${esc((i.gates || [])[0].when)}</div>` : ''}
+      <div class="row mt">${implBadge(i.impl?.state)}</div>
+    </div>`;
+  }).join('');
+
+  $view().innerHTML = `
+    <div class="panel mb"><div class="panel-b">
+      <div class="row">
+        <div class="chip ${d === 'video' ? 'on' : ''}" id="i-video" style="cursor:pointer">视频域 · ${cntLabel(all.schemes.video)}</div>
+        <div class="chip ${d === 'audio' ? 'on' : ''}" id="i-audio" style="cursor:pointer">音频域 · ${cntLabel(all.schemes.audio)}</div>
+      </div>
+      <div class="row mt">${groups.map((g) => `<div class="chip">${esc(g.code)} ${esc(g.label)} · ${num(g.weight, 2)}</div>`).join('')}</div>
+    </div></div>
+    <div class="grid g2">${cards}</div>
+    <div class="panel mt"><div class="panel-h"><h2>全局参数（参数集 ${esc(all.params.version)}）</h2></div>
+      <div class="panel-b"><div class="pre"><code>${esc(JSON.stringify(all.params, null, 1))}</code></div></div></div>`;
+  document.getElementById('i-video').onclick = () => { APP.indDomain = 'video'; viewIndicators(); };
+  document.getElementById('i-audio').onclick = () => { APP.indDomain = 'audio'; viewIndicators(); };
+  document.querySelectorAll('.copy-tex').forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await copyText(b.dataset.tex || '');
+        toast('LaTeX 已复制，可直接粘进 MathType');
+      } catch (e) { toast('复制失败：' + e.message, true); }
+    };
+  });
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const okc = document.execCommand('copy');
+  document.body.removeChild(ta);
+  if (!okc) throw new Error('浏览器拒绝了剪贴板写入');
+}
+
+// ---------------- 能力矩阵 ----------------
+const CHANNEL_LABEL = { local: ['本地预处理', 'info'], cloud: ['云端模型', 'warn'], none: ['不计划实现', 'gray'] };
+function capState(r) {
+  if (r.channel === 'none') return badge('不适用', 'gray');
+  if (r.available) return badge(r.channel === 'cloud' ? '云端可用' : '本机可用', 'ok');
+  return r.channel === 'cloud' ? badge('云端待配置', 'warn') : badge('本机不可用', 'bad');
+}
+
+async function viewCapabilities() {
+  const m = await api.capabilities();
+  const su = m.summary || {};
+  $view().innerHTML = `
+    <div class="panel mb"><div class="panel-b">
+      <h1>能力矩阵</h1>
+      <div class="row">
+        ${badge(`可用 ${su.available}/${su.total}`, 'info')}
+        ${badge(`本机 ${su.local_available}/${su.local_total}`, 'gray')}
+        ${badge(`云端 ${su.cloud_available}/${su.cloud_total}`, su.cloud_configured ? 'gray' : 'warn')}
+        ${su.cloud_configured ? badge('云端已配置', 'ok') : badge('云端未配置 · 任务只登记不发请求', 'warn')}
+      </div>
+    </div></div>
+    <div class="panel"><div class="panel-b tight">${table([
+    { title: '能力', render: (r) => `<b>${esc(r.name)}</b><div class="tiny mono muted">${esc(r.code)}</div>` },
+    { title: '通道', render: (r) => badge((CHANNEL_LABEL[r.channel] || [r.channel, 'gray'])[0], (CHANNEL_LABEL[r.channel] || [0, 'gray'])[1]) },
+    { title: '状态', render: capState },
+    { title: '提供方', render: (r) => `<span class="small">${esc(r.provider || '—')}</span>` },
+    { title: '影响指标', render: (r) => (r.affects || []).map((x) => `<span class="chip tiny">${esc(x)}</span>`).join(' ') },
+    { title: '接入方式', render: (r) => `<span class="small">${esc(r.reason || '')}${r.fix ? `<div class="tiny muted">接入：${esc(r.fix)}</div>` : ''}</span>` },
+  ], m.items)}</div></div>`;
+}
+
+// ---------------- 数据建档 ----------------
+async function viewData(params, q) {
+  const cid = q.get('c') || APP.dataClass || 'Course';
+  APP.dataClass = cid;
+  const cls = APP.onto.classes.find((c) => c.id === cid) || APP.onto.classes[0];
+  const res = await api.entities(cls.id, 'limit=100');
+  const colsOf = (rows) => {
+    const keys = new Set();
+    rows.slice(0, 8).forEach((r) => Object.keys(r).forEach((k) => keys.add(k)));
+    return [...keys].filter((k) => !['deleted_at'].includes(k)).slice(0, 9);
+  };
+  const keys = colsOf(res.rows || []);
+  $view().innerHTML = `
+    <div class="split">
+      <div class="panel"><div class="panel-h"><h2>概念</h2></div>
+        <div class="panel-b tight list-nav">
+          ${APP.onto.classes.map((c) => `<a class="${c.id === cls.id ? 'active' : ''}" href="#/data?c=${c.id}">${esc(c.label)}
+            <span class="tiny muted">${esc(c.id)}</span></a>`).join('')}
+        </div></div>
+      <div>
+        <div class="panel mb"><div class="panel-h">
+          <h2>${esc(cls.label)} <span class="small muted">${res.total} 条</span></h2>
+          <div class="row"><button class="primary mini" id="btn-new">+ 新建</button>
+            <button class="mini" id="btn-schema">查看字段</button></div></div>
+          <div class="panel-b tight">${table(keys.map((k) => ({
+    title: k, render: (r) => {
+      const v = r[k];
+      if (v === null || v === undefined) return '<span class="muted">—</span>';
+      if (typeof v === 'object') return `<span class="tiny mono">${esc(JSON.stringify(v).slice(0, 40))}</span>`;
+      return `<span class="${String(v).length > 40 ? 'cell-clip' : ''}">${esc(String(v).slice(0, 80))}</span>`;
+    },
+  })).concat([{ title: '', render: (r) => `<button class="mini" data-edit="${r.id}">编辑</button>
+      <button class="mini danger" data-del="${r.id}">删除</button>` }]), res.rows, { empty: '这个类还没有实例' })}</div></div>
+      </div>
+    </div>`;
+  document.getElementById('btn-new').onclick = () => dataModal(cls, null);
+  document.getElementById('btn-schema').onclick = async () => {
+    const d = await api.ontoClass(cls.id);
+    modal(cls.label + ' · 字段', `<div class="pre"><code>${esc(JSON.stringify(d.class.fields, null, 1))}</code></div>`);
+  };
+  document.querySelectorAll('[data-edit]').forEach((b) => {
+    b.onclick = async () => dataModal(cls, res.rows.find((r) => r.id === b.dataset.edit));
+  });
+  document.querySelectorAll('[data-del]').forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm(`确认删除该 ${cls.label}？软删除会保留审计。`)) return;
+      try { await api.remove(cls.id, b.dataset.del); toast('已删除'); viewData(params, q); }
+      catch (e) { toast(e.message, true); }
+    };
+  });
+}
+
+function dataModal(cls, row) {
+  const rels = (cls.relations_out || []);
+  modal((row ? '编辑 ' : '新建 ') + cls.label, U.formHtml(cls.fields, row || {}, 2), [
+    { label: '取消' },
+    {
+      label: row ? '保存' : '创建', primary: true, onClick: async () => {
+        const data = U.collect(document.getElementById('modal-body'), cls.fields);
+        try {
+          if (row) await api.update(cls.id, row.id, data);
+          else await api.create(cls.id, data);
+          toast('已保存'); route();
+        } catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
+}
+
+// ---------------- 数据库 ----------------
+const DB_STMT_LABEL = { list: '列表查询', row: '单行查询', insert: '新增语句', update: '修改语句', delete: '删除语句' };
+
+async function viewDb(params = {}) {
+  const [info, tb] = await Promise.all([api.dbInfo(), api.dbTables()]);
+  const names = (tb.tables || []).map((t) => t.name);
+  if (params.table && names.includes(params.table)) { APP.dbTable = params.table; APP.dbStmt = null; }
+  // 缓存的表名可能来自上一次库（换库/重建后失效），先落到清单里真实存在的那一张
+  if (!names.includes(APP.dbTable)) APP.dbTable = names[0];
+  const cur = APP.dbTable;
+  if (!cur) {
+    // 库还没建表（MySQL 刚起、schema 未同步）：给可操作的提示，而不是抛「只允许查看…」
+    $view().innerHTML = `<div class="panel"><div class="panel-b">
+      <h3>数据库还没有可查看的表</h3>
+      <p class="small muted">${info.ok
+    ? '连接正常，但当前库里还没有本体生成的表。执行一次 schema 同步即可：'
+      + '<code>python backend/tools/schema_sync.py</code>'
+    : '数据库未连接：' + esc(info.error || '原因不明')} 表结构由本体生成，建好后本页会列出全部表与说明。</p>
+    </div></div>`;
+    return;
+  }
+  const data = await api.dbRows(cur, 30, 0);
+  const doc = data.doc || { columns: [], notes: [], relations: [] };
+  const st = data.statements || {};
+  const stKeys = Object.keys(st).filter((k) => k !== 'note');
+  const pick = stKeys.indexOf(APP.dbStmt) >= 0 ? APP.dbStmt : stKeys[0];
+  const cls = doc.class ? APP.onto.classes.find((c) => c.id === doc.class) : null;
+  const keys = Object.keys(data.rows[0] || {}).slice(0, 9);
+  const cols = keys.map((k) => ({
+    title: k, render: (r) => {
+      const v = r[k];
+      if (k === 'deleted_at' && v) return `<span class="tiny">${esc(String(v).slice(0, 19))}</span> ${badge('软删', 'gray')}`;
+      if (v === null || v === undefined) return '<span class="muted">NULL</span>';
+      if (typeof v === 'object') return `<span class="tiny mono">${esc(JSON.stringify(v))}</span>`;
+      return `<span class="mono tiny">${esc(String(v).slice(0, 60))}</span>`;
+    },
+  }));
+  if (doc.editable) {
+    cols.push({
+      title: '', render: (r) => `<button class="mini" data-dbe="${r.id}">编辑</button>
+        <button class="mini danger" data-dbd="${r.id}">删除</button>`,
+    });
+  }
+  $view().innerHTML = `
+    <div class="panel mb"><div class="panel-b">
+      <div class="row">
+        <div>${badge(info.ok ? '已连接' : '未连接', info.ok ? 'ok' : 'bad')}
+          <span class="small mono">${esc(info.host)}:${esc(info.port)}/${esc(info.database)}</span></div>
+        <span class="muted small">用户 ${esc(info.user)} · MySQL ${esc(info.version || '')} · ${tb.tables.length} 张表</span>
+      </div>
+    </div></div>
+    <div class="db-layout">
+      <div class="panel db-nav"><div class="panel-h"><h2>表</h2><span class="small muted">${tb.tables.length}</span></div>
+        <div class="panel-b tight list-nav">
+          ${tb.tables.map((t) => `<a class="${t.name === cur ? 'active' : ''}" href="#/db/${t.name}">
+            ${esc(t.name)} <span class="tiny muted">${t.actual_rows}</span></a>`).join('')}
+        </div></div>
+
+      <div>
+        <div class="panel mb"><div class="panel-h">
+          <h2>${esc(cur)} <span class="small muted">${data.total} 行 · 显示前 30</span></h2>
+          <div class="row">${doc.editable
+    ? '<button class="primary mini" id="btn-db-new">+ 新增一行</button>'
+    : '<span class="small muted">系统维护，只读</span>'}</div></div>
+          <div class="panel-b tight db-table">${table(cols, data.rows)}</div></div>
+
+        <div class="panel"><div class="panel-h"><h2>SQL 查看</h2>
+          <span class="small muted">系统实际执行的语句 · 只读</span></div>
+          <div class="panel-b">
+            <div class="row wrap">${stKeys.map((k) => `<a class="chip ${k === pick ? 'on' : ''}" data-st="${k}" href="javascript:void 0">${DB_STMT_LABEL[k] || k}</a>`).join('')}</div>
+            <div class="pre mt"><code id="sql-view">${esc(st[pick] || '—')}</code></div>
+            <div class="row mt">
+              <button class="mini" id="btn-copy-sql">复制语句</button>
+              ${st.note ? `<span class="small muted">${esc(st.note)}</span>` : ''}
+            </div>
+            <div class="tiny muted mt">增 / 改 / 删只能点按钮：参数校验、公理检查、审计都由系统做，界面上不开放手写 SQL。</div>
+          </div></div>
+      </div>
+
+      <div class="panel db-doc-panel"><div class="panel-h"><h2>表说明</h2>
+        <span class="small muted">${esc(doc.label || '')}</span></div>
+        <div class="panel-b">
+          <div class="db-meta">
+            <div class="db-meta-comment small">${esc(doc.comment || '（本体里没给这个类写注释）')}</div>
+            <div class="db-meta-kv">
+              <span>表名 <code class="tiny">${esc(cur)}</code></span>
+              <span>对应类 ${doc.class
+    ? `<a href="#/ontology/${doc.class}">${esc(doc.label)} <span class="tiny muted">${esc(doc.class)}</span></a>`
+    : '<span class="muted">无（关系边表）</span>'}</span>
+              <span>行数 <b>${data.total}</b></span>
+              <span>字段 <b>${(doc.columns || []).length}</b></span>
+            </div>
+          </div>
+          <h3 class="mt">字段含义</h3>
+          <div class="db-doc db-doc-cols">${(doc.columns || []).map((c) => `<div class="db-doc-row">
+              <code>${esc(c.column)}</code>
+              <div><b>${esc(c.label)}</b> <span class="tiny muted">${esc(c.type)}</span>
+                ${c.required ? badge('必填', 'info') : ''}${c.unique ? badge('唯一', 'info') : ''}${c.managed ? badge('系统写', 'gray') : ''}
+                ${c.comment ? `<div class="tiny muted">${esc(c.comment)}</div>` : ''}</div>
+            </div>`).join('')}</div>
+          ${(doc.relations || []).length ? `<h3 class="mt">关系列</h3>
+            <div class="db-doc db-doc-cols">${doc.relations.map((r) => `<div class="db-doc-row">
+              <code>${esc(r.column)}</code>
+              <div>${esc(r.label)}
+                <span class="tiny muted">${esc(r.cardinality || '')}${r.direction === 'range' ? ' · 反向列' : ''}</span>
+                ${r.comment ? `<div class="tiny muted">${esc(r.comment)}</div>` : ''}</div>
+            </div>`).join('')}</div>` : ''}
+          ${(doc.notes || []).length ? `<h3 class="mt">说明</h3>
+            <ul class="db-notes">${doc.notes.map((n) => `<li class="tiny muted">${esc(n)}</li>`).join('')}</ul>` : ''}
+        </div></div>
+    </div>`;
+
+  document.querySelectorAll('[data-st]').forEach((a) => {
+    a.onclick = () => { APP.dbStmt = a.dataset.st; viewDb(); };
+  });
+  const btnCopy = document.getElementById('btn-copy-sql');
+  if (btnCopy) {
+    btnCopy.onclick = async () => {
+      await copyText(document.getElementById('sql-view').textContent);
+      toast('语句已复制');
+    };
+  }
+  const btnNew = document.getElementById('btn-db-new');
+  if (btnNew && cls) btnNew.onclick = () => dataModal(cls, null);
+  document.querySelectorAll('[data-dbe]').forEach((b) => {
+    b.onclick = () => {
+      if (!cls) return;
+      dataModal(cls, data.rows.find((r) => r.id === b.dataset.dbe));
+    };
+  });
+  document.querySelectorAll('[data-dbd]').forEach((b) => {
+    b.onclick = async () => {
+      if (!cls) return;
+      const row = data.rows.find((r) => r.id === b.dataset.dbd) || {};
+      const name = row.name || row.title || row.session_code || row.course_code || b.dataset.dbd;
+      if (!confirm(`确认删除「${name}」？软删除，审计留痕，可在表里看到 deleted_at。`)) return;
+      try { await api.remove(cls.id, b.dataset.dbd); toast('已删除'); viewDb(); }
+      catch (e) { toast(e.message, true); }
+    };
+  });
+}
+
+// ---------------- 审计 ----------------
+async function viewAudit() {
+  const r = await api.entities('AuditEvent', 'limit=120&order=created_at%20DESC');
+  $view().innerHTML = `
+    <div class="panel"><div class="panel-h"><h2>审计事件</h2><span class="small muted">最近 ${r.rows.length} 条</span></div>
+      <div class="panel-b tight">${table([
+    { title: '时间', render: (x) => `<span class="mono tiny">${esc(dt(x.created_at))}</span>` },
+    { title: '动作', render: (x) => badge(x.action, x.action.includes('delete') ? 'bad' : x.action.includes('evaluate') ? 'info' : 'gray') },
+    { title: '对象', render: (x) => `<span class="mono tiny">${esc(x.target_class || '')} ${esc(x.target_id || '')}</span>` },
+    { title: '操作者', render: (x) => `<span class="small">${esc(x.actor || '')}</span>` },
+    { title: '详情', render: (x) => `<span class="tiny mono">${esc(JSON.stringify(x.detail || {}).slice(0, 150))}</span>` },
+  ], r.rows, { empty: '暂无审计记录' })}</div></div>`;
+}
+
+boot();

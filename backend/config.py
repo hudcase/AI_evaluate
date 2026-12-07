@@ -1,137 +1,130 @@
-"""config.py — 运行配置
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""config.py — 路径、数据库与运行参数
 
-所有可调项集中在这里，支持环境变量覆盖（部署时不必改代码）。
-刻意保持"零依赖"：只用标准库与 os.environ。
+所有可调项都走环境变量，默认值按本机现状给出。项目根目录由本文件位置推导，
+因此整个目录可以整体搬走（含 runtime/ 与 vendor/）。
 """
 import os
-import shutil
 import sys
 
-# ---------------------------------------------------------------- 路径
-#
-# 三种形态共用这一份配置：
-#   源码运行      BACKEND_DIR = <项目>/software/backend，数据在 <项目>/software/data
-#   打包成 exe    资源随 _MEIPASS 解出（只读），数据落 %LOCALAPPDATA%\\EvalConsole\\data
-#   便携模式      exe 同级存在可写 data\\ 目录，优先写在那里（拷 U 盘就能带走）
+BACKEND = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(BACKEND)
 
-BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-SOFTWARE_DIR = os.path.dirname(BACKEND_DIR)
+# 让 vendor/ 里的 pymysql / numpy / cv2 可被导入（追加到末尾，不覆盖已装版本）
+_VENDOR = os.path.join(ROOT, 'vendor')
+if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
+    sys.path.append(_VENDOR)
 
-# PyInstaller 打包后 __file__ 指向 _MEIPASS 下的虚拟路径，静态资源也在那里
-FROZEN = bool(getattr(sys, 'frozen', False))
-RESOURCE_DIR = getattr(sys, '_MEIPASS', SOFTWARE_DIR)
-FRONTEND_DIR = os.path.join(RESOURCE_DIR, 'frontend')
+CONF_DIR = os.path.join(ROOT, 'conf', 'ontology')
+DOCS_DIR = os.path.join(ROOT, 'docs')
+FRONTEND_DIR = os.path.join(ROOT, 'frontend')
 
-APP_NAME = 'EvalConsole'
+
+def _writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, '.write_probe')
+        with open(probe, 'w') as f:
+            f.write('ok')
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
 
 
 def _default_data_dir():
-    env = os.environ.get('EVAL_DATA_DIR')
-    if env:
-        return env
-    if not FROZEN:
-        return os.path.join(SOFTWARE_DIR, 'data')
-    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-    portable = os.path.join(exe_dir, 'data')
-    if os.path.isdir(portable) and os.access(portable, os.W_OK):
-        return portable
-    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
-    return os.path.join(base, APP_NAME, 'data')
+    """项目目录不可写（例如被放进 Program Files）时退到用户目录。"""
+    preferred = os.path.join(ROOT, 'data')
+    if _writable(preferred):
+        return preferred
+    fallback = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), 'OntoEval', 'data')
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
 
 
-# 数据目录：默认放在 software/data，可用 EVAL_DATA_DIR 指到别处（如大盘）
-DATA_DIR = _default_data_dir()
-DB_PATH = os.environ.get('EVAL_DB') or os.path.join(DATA_DIR, 'eval.db')
+DATA_DIR = os.environ.get('ONTO_DATA_DIR') or _default_data_dir()
 MEDIA_DIR = os.path.join(DATA_DIR, 'media')
-EXPORT_DIR = os.path.join(DATA_DIR, 'exports')
+UPLOAD_DIR = os.path.join(MEDIA_DIR, 'upload')     # 上传副本按场次分目录存放
+DERIVED_DIR = os.path.join(DATA_DIR, 'derived')
 LOG_DIR = os.path.join(DATA_DIR, 'logs')
-# 运行时状态（实际端口、窗口 URL），第二个实例靠它找到已在跑的窗口
-RUNTIME_FILE = os.path.join(DATA_DIR, 'runtime.json')
-# 浏览器内核配置（Edge app 模式的 user-data-dir）。刻意放在 data/ 之外：
-# 20 MB 的浏览器缓存不该混进业务数据备份里
-UI_DIR = os.path.join(os.path.dirname(os.path.abspath(DATA_DIR)), 'ui-profile')
+CLOUD_DIR = os.path.join(DATA_DIR, 'cloud')        # 上云任务队列（预留）
+for _d in (DATA_DIR, MEDIA_DIR, UPLOAD_DIR, DERIVED_DIR, LOG_DIR, CLOUD_DIR):
+    os.makedirs(_d, exist_ok=True)
 
-# 桌面模式：由 desktop/main.py 置 1，前端据此显示原生按钮（选目录／另存为）
-DESKTOP = os.environ.get('EVAL_DESKTOP') == '1'
+# ---- MySQL ----
+MYSQL_HOST = os.environ.get('ONTO_MYSQL_HOST', '127.0.0.1')
+MYSQL_PORT = int(os.environ.get('ONTO_MYSQL_PORT', '3306'))
+MYSQL_USER = os.environ.get('ONTO_MYSQL_USER', 'onto_app')
+MYSQL_PASSWORD = os.environ.get('ONTO_MYSQL_PASSWORD', 'Onto@2026')
+MYSQL_DB = os.environ.get('ONTO_MYSQL_DB', 'onto_eval')
+MYSQL_CHARSET = 'utf8mb4'
 
-# ---------------------------------------------------------------- 服务
+# ---- 服务 ----
+HOST = os.environ.get('ONTO_HOST', '127.0.0.1')
+PORT = int(os.environ.get('ONTO_PORT', '8770'))
 
-HOST = os.environ.get('EVAL_HOST', '127.0.0.1')
-PORT = int(os.environ.get('EVAL_PORT', '8000'))
+# ---- 外部工具 ----
+FFMPEG_BIN = os.environ.get('ONTO_FFMPEG_BIN') or ''
+FACE_MODEL = os.environ.get('ONTO_FACE_MODEL') or os.path.join(ROOT, 'vendor', 'models', 'face_detection_yunet_2023mar.onnx')
 
-# 原型期不做鉴权：接口已按 Authorization: Bearer 预留，置 1 即校验
-AUTH_REQUIRED = os.environ.get('EVAL_AUTH') == '1'
-AUTH_TOKEN = os.environ.get('EVAL_TOKEN', 'dev-token')
+AUDIT_ACTOR = os.environ.get('ONTO_ACTOR', 'local')
 
-# ---------------------------------------------------------------- 跨站防护
-#
-# 桌面模式（或任何 127.0.0.1 单机部署）下，浏览器里的任意网页都能向本机端口发
-# "简单请求"——表单 POST 不需要预检，读不到响应也能把数据改掉。因此：
-#   ALLOW_ANY_ORIGIN=False 时不发 Access-Control-Allow-Origin: *，
-#   并且校验写操作的 Origin / Sec-Fetch-Site，跨站一律 403。
-# 局域网演示（--host 0.0.0.0）才放开成 *，否则投屏机上取不到数据。
-ALLOW_ANY_ORIGIN = os.environ.get('EVAL_CORS_ANY') == '1'
-ALLOWED_ORIGINS = set()          # 由 app.start_server() 按实际端口填入
+# ---- 上云（没配就如实说"未配置"，不发任何网络请求）----
+CLOUD_BASE = os.environ.get('ONTO_CLOUD_BASE', '')
+CLOUD_KEY = os.environ.get('ONTO_CLOUD_KEY', '')
+CLOUD_PROVIDER = os.environ.get('ONTO_CLOUD_PROVIDER', '')
 
-# ---------------------------------------------------------------- 限制
+# ---- 上云：Paraformer 音频转写（services/cloud_asr.py 读这些）----
+# provider：funasr（自建 funasr-server，multipart 直传，推荐）
+#           dashscope（阿里云百炼 paraformer-v2，异步 file_urls）
+# 留空则按 CLOUD_BASE 猜：地址里有 dashscope 判 dashscope，否则 funasr。
+ASR_PROVIDER = (os.environ.get('ONTO_ASR_PROVIDER') or '').strip().lower()
+ASR_MODEL = (os.environ.get('ONTO_ASR_MODEL') or '').strip()   # 空则用各后端默认
+ASR_CHUNK_S = float(os.environ.get('ONTO_ASR_CHUNK_S') or '300')    # 切片长度（秒）
+ASR_TIMEOUT = float(os.environ.get('ONTO_ASR_TIMEOUT') or '180')    # 单片超时 / 轮询上限
+ASR_RETRY = int(os.environ.get('ONTO_ASR_RETRY') or '2')            # 单片失败重试次数
+# 是否请求说话人分离。默认关：双轨录音的「领夹=教师 / 全向=学员」是物理先验，
+# 比 diarization 的匿名标签可靠（v3.0 §5.1(3)：只承诺师生二分类）。
+ASR_SPK = (os.environ.get('ONTO_ASR_SPK') or '0') not in ('0', 'false', 'False', 'no')
+# dashscope 专用：音频切片必须先落到服务端可下载的 URL（OSS 或内网静态服务）。
+# 不配就明确报「缺文件宿主」，不假装上传成功。
+ASR_FILE_BASE = (os.environ.get('ONTO_ASR_FILE_BASE') or '').strip()
+# 整段优先：dashscope 单文件支持 12 小时 / 2 GB，整段送比切片送更准——
+# 切片会让每片各自做说话人聚类，簇编号跨片不连续，长静音处的句子还会被切断。
+# auto（默认）= 只在 dashscope 且不超限时整段，失败自动退回切片；never = 一律切片；
+# always = 也允许自建 funasr 整段（内存与超时要自己确认）。
+ASR_WHOLE = (os.environ.get('ONTO_ASR_WHOLE') or 'auto').strip().lower()
+ASR_WHOLE_MAX_S = float(os.environ.get('ONTO_ASR_WHOLE_MAX_S') or '43200')   # 12 h
+ASR_WHOLE_MAX_MB = float(os.environ.get('ONTO_ASR_WHOLE_MAX_MB') or '2048')  # 2 GB
 
-MAX_JSON_BYTES = 64 * 1024                 # 契约规定 64 KiB
-MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # multipart 直传上限 2 GiB
-CHUNK = 1024 * 256
-
-# 留存天数（与文档一致：4K 原片 7 天、48k 音频 30 天、派生 30 天）
-RETENTION = {'video': 7, 'audio': 30, 'slides': None, 'goals': None}
-
-# ---------------------------------------------------------------- 模型网关
-
-# provider：stub（默认，确定性占位，不联网）/ openai（OpenAI 兼容端点）/ none（不可用）
-MODEL_PROVIDER = os.environ.get('MODEL_PROVIDER', 'stub').lower()
-MODEL_BASE_URL = os.environ.get('MODEL_BASE_URL', '')
-MODEL_API_KEY = os.environ.get('MODEL_API_KEY', '')
-MODEL_NAMES = {
-    'asr': os.environ.get('MODEL_ASR', 'asr-zh-v4'),
-    'ocr': os.environ.get('MODEL_OCR', 'ocr-page-v2'),
-    'embed': os.environ.get('MODEL_EMBED', 'emb-1024'),
-    'llm': os.environ.get('MODEL_LLM', 'llm-chat'),
-    'vlm': os.environ.get('MODEL_VLM', 'vlm-frame-v3'),
-}
-MODEL_TIMEOUT = int(os.environ.get('MODEL_TIMEOUT', '60'))
-MODEL_RETRY = int(os.environ.get('MODEL_RETRY', '3'))
-CACHE_TTL_DAYS = 7
-
-# 价目（元）。仅为成本可见性服务，真实单价按合同改这里即可
-PRICING = {
-    'asr':   {'per_minute': 0.012},
-    'ocr':   {'per_page': 0.03},
-    'embed': {'per_1k_tokens': 0.0005},
-    'llm':   {'per_1k_in': 0.008, 'per_1k_out': 0.024},
-    'vlm':   {'per_image': 0.004},
+# ---- 上传 ----
+MAX_UPLOAD_MB = int(os.environ.get('ONTO_MAX_UPLOAD_MB', '2048'))
+UPLOAD_EXTS = {
+    'video': ('.mp4', '.mov', '.mkv', '.avi', '.flv', '.m4v', '.ts'),
+    'audio': ('.m4a', '.wav', '.mp3', '.aac', '.flac', '.ogg', '.wma', '.amr'),
+    'slides': ('.pptx', '.ppt', '.pdf', '.key'),
+    'document': ('.doc', '.docx', '.txt', '.md', '.xlsx', '.csv'),
 }
 
-# ---------------------------------------------------------------- 外部工具
 
-# 转码与抽帧依赖 ffmpeg；没有就跳过该阶段并显式标记 degraded，不假装做过
-FFMPEG = os.environ.get('FFMPEG_BIN') or shutil.which('ffmpeg')
-FFPROBE = os.environ.get('FFPROBE_BIN') or shutil.which('ffprobe')
+def find_tool(name, env_var='', vendor_rel=''):
+    """FFMPEG_BIN → vendor 内置 → PATH。返回 (path, source)。"""
+    env = os.environ.get(env_var) if env_var else ''
+    if env and os.path.isfile(env):
+        return env, 'env'
+    if vendor_rel:
+        cand = os.path.join(ROOT, vendor_rel)
+        if os.path.isfile(cand):
+            return cand, 'vendor'
+    import shutil
+    found = shutil.which(name)
+    return (found, 'path') if found else (None, 'missing')
 
 
-def ensure_dirs():
-    for d in (DATA_DIR, MEDIA_DIR, EXPORT_DIR, LOG_DIR):
-        os.makedirs(d, exist_ok=True)
+def find_ffmpeg():
+    return find_tool('ffmpeg', 'ONTO_FFMPEG_BIN', os.path.join('vendor', 'ffmpeg', 'bin', 'ffmpeg.exe'))
 
 
-def describe():
-    """给 /api/health 与启动日志用的一行摘要"""
-    caps = {}
-    for cap in ('asr', 'ocr', 'embed', 'llm', 'vlm'):
-        if MODEL_PROVIDER == 'openai' and MODEL_BASE_URL and MODEL_API_KEY:
-            caps[cap] = 'ok'
-        elif MODEL_PROVIDER == 'stub':
-            caps[cap] = 'degraded'      # 能调通，但产出是占位，不是真推理
-        else:
-            caps[cap] = 'unavailable'
-    return {
-        'provider': MODEL_PROVIDER,
-        'capabilities': caps,
-        'ffmpeg': bool(FFMPEG),
-    }
+def find_ffprobe():
+    return find_tool('ffprobe', 'ONTO_FFPROBE_BIN', os.path.join('vendor', 'ffmpeg', 'bin', 'ffprobe.exe'))

@@ -1,7 +1,8 @@
 {
-  "pid": 22196,
-  "port": 8000,
-  "url": "http://127.0.0.1:8000/",
-  "shell": "edge-app",
-  "started_at": "2026-11-15T21:32:22"
+  "pid": 23284,
+  "port": 8770,
+  "url": "http://127.0.0.1:8770/",
+  "started_at": "2026-12-07 17:50:21",
+  "python": "D:\\Graduate Study\\揭榜挂帅-基于AI的培训教学质量评估系统\\OntoEval\\runtime\\python\\python.exe",
+  "root": "D:\\Graduate Study\\揭榜挂帅-基于AI的培训教学质量评估系统\\OntoEval"
 }
