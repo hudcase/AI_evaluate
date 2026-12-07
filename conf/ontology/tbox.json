@@ -1,0 +1,1525 @@
+{
+  "profile": "TQEO",
+  "label": "培训教学质量评价本体",
+  "version": "1.0.0",
+  "namespace": "http://eval.local/tqeo#",
+  "comment": "TBox：概念、属性、关系、公理与受控动作。ABox（实例）存 MySQL，表结构由本文件自动生成。修改本文件即修改系统的语义口径，不需要改业务代码。",
+  "classes": [
+    {
+      "id": "Course",
+      "label": "培训课程",
+      "parent": null,
+      "comment": "同一课程可开多场；课程承载目标版本。",
+      "fields": [
+        {
+          "id": "course_code",
+          "label": "课程编号",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64,
+          "managed": "system",
+          "generated": "code",
+          "prefix": "KC",
+          "comment": "系统生成：KC-YYYY-NNNN，按学年流水，删除后不复用"
+        },
+        {
+          "id": "name",
+          "label": "课程名称",
+          "type": "string",
+          "required": true,
+          "max": 200
+        },
+        {
+          "id": "org",
+          "label": "主办机构",
+          "type": "string",
+          "max": 200
+        },
+        {
+          "id": "objective_version",
+          "label": "目标版本",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "status",
+          "label": "状态",
+          "type": "enum",
+          "options": [
+            "启用",
+            "停用"
+          ],
+          "default": "启用",
+          "managed": "system",
+          "comment": "系统派生：还有未归档场次即启用，全部归档后置停用；用户不可改"
+        }
+      ]
+    },
+    {
+      "id": "Teacher",
+      "label": "授课教师",
+      "fields": [
+        {
+          "id": "teacher_code",
+          "label": "教师编号",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64
+        },
+        {
+          "id": "name",
+          "label": "姓名",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "org",
+          "label": "所属单位",
+          "type": "string",
+          "max": 200
+        },
+        {
+          "id": "title",
+          "label": "职称",
+          "type": "string",
+          "max": 64
+        }
+      ]
+    },
+    {
+      "id": "Session",
+      "label": "教学场次",
+      "comment": "评价的最小单元。T（计划评价跨度）与 Nseat（在座人数）在此冻结，全部分母类指标依赖它们。",
+      "fields": [
+        {
+          "id": "session_code",
+          "label": "场次号",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64
+        },
+        {
+          "id": "title",
+          "label": "场次标题",
+          "type": "string",
+          "max": 200
+        },
+        {
+          "id": "session_date",
+          "label": "开课日期",
+          "type": "date",
+          "required": true
+        },
+        {
+          "id": "start_time",
+          "label": "真实开课点",
+          "type": "string",
+          "max": 16
+        },
+        {
+          "id": "planned_span_s",
+          "label": "计划评价跨度 T（秒）",
+          "type": "int",
+          "required": true
+        },
+        {
+          "id": "seat_count",
+          "label": "在座人数 Nseat",
+          "type": "int"
+        },
+        {
+          "id": "state",
+          "label": "状态",
+          "type": "enum",
+          "options": [
+            "草稿",
+            "已建档",
+            "预处理中",
+            "待评价",
+            "已评价",
+            "已复核",
+            "已归档"
+          ],
+          "default": "草稿",
+          "managed": "system",
+          "comment": "系统派生：按媒资/预处理作业/评价发布/复核裁定实际情况自动推进，用户不可改"
+        },
+        {
+          "id": "note",
+          "label": "备注",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "Participant",
+      "label": "参训者",
+      "fields": [
+        {
+          "id": "participant_code",
+          "label": "人员编号",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "name",
+          "label": "姓名",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "seat_no",
+          "label": "座位号",
+          "type": "string",
+          "max": 16
+        },
+        {
+          "id": "dept",
+          "label": "部门",
+          "type": "string",
+          "max": 200
+        },
+        {
+          "id": "role",
+          "label": "角色",
+          "type": "enum",
+          "options": [
+            "学员",
+            "助教",
+            "旁听"
+          ],
+          "default": "学员"
+        }
+      ]
+    },
+    {
+      "id": "Objective",
+      "label": "教学目标",
+      "comment": "A 指标的分母来源。批准前不得用于正式计分。",
+      "fields": [
+        {
+          "id": "code",
+          "label": "目标编号 G",
+          "type": "string",
+          "required": true,
+          "max": 16
+        },
+        {
+          "id": "text",
+          "label": "可观察学习结果",
+          "type": "text",
+          "required": true
+        },
+        {
+          "id": "weight",
+          "label": "目标权重",
+          "type": "float",
+          "default": 1.0
+        },
+        {
+          "id": "pdf_pages",
+          "label": "课件页码",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "approved",
+          "label": "是否批准",
+          "type": "bool",
+          "default": false
+        },
+        {
+          "id": "approved_by",
+          "label": "批准人",
+          "type": "string",
+          "max": 64
+        }
+      ]
+    },
+    {
+      "id": "Checkpoint",
+      "label": "检查点",
+      "fields": [
+        {
+          "id": "code",
+          "label": "检查点编号 K",
+          "type": "string",
+          "required": true,
+          "max": 16
+        },
+        {
+          "id": "criterion",
+          "label": "可核验判据",
+          "type": "text",
+          "required": true
+        },
+        {
+          "id": "weight",
+          "label": "检查点权重",
+          "type": "float",
+          "default": 1.0
+        },
+        {
+          "id": "judge_note",
+          "label": "判读说明",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "MediaAsset",
+      "label": "媒体资产",
+      "comment": "原片与派生物分开登记。origin=in_place 表示就地登记的原片，删除时必须走守卫。",
+      "fields": [
+        {
+          "id": "asset_code",
+          "label": "资产编号",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64
+        },
+        {
+          "id": "kind",
+          "label": "类型",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "video",
+            "audio",
+            "slides",
+            "document"
+          ]
+        },
+        {
+          "id": "role",
+          "label": "机位/声道角色",
+          "type": "enum",
+          "options": [
+            "teacher_cam",
+            "student_cam",
+            "teacher_mic",
+            "room_mic",
+            "slides",
+            "other"
+          ]
+        },
+        {
+          "id": "path",
+          "label": "绝对路径",
+          "type": "string",
+          "required": true,
+          "max": 512
+        },
+        {
+          "id": "duration_s",
+          "label": "时长（秒）",
+          "type": "float"
+        },
+        {
+          "id": "sample_rate",
+          "label": "采样率",
+          "type": "int"
+        },
+        {
+          "id": "channels",
+          "label": "声道数",
+          "type": "int"
+        },
+        {
+          "id": "fps",
+          "label": "帧率",
+          "type": "float"
+        },
+        {
+          "id": "width",
+          "label": "宽",
+          "type": "int"
+        },
+        {
+          "id": "height",
+          "label": "高",
+          "type": "int"
+        },
+        {
+          "id": "checksum",
+          "label": "校验和",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "origin",
+          "label": "来源",
+          "type": "enum",
+          "options": [
+            "in_place",
+            "derived",
+            "uploaded"
+          ],
+          "default": "in_place"
+        },
+        {
+          "id": "state",
+          "label": "状态",
+          "type": "enum",
+          "options": [
+            "已登记",
+            "已探测",
+            "预处理完成",
+            "预处理失败",
+            "已上云"
+          ],
+          "default": "已登记"
+        }
+      ]
+    },
+    {
+      "id": "Transcript",
+      "label": "转写",
+      "comment": "转写是证据的一等公民。没有本地 ASR 时，导入外部转写即可让 A、B1、B4、B6、C1 出分。",
+      "fields": [
+        {
+          "id": "transcript_code",
+          "label": "转写编号",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "source",
+          "label": "来源",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "asr_local",
+            "asr_external",
+            "manual",
+            "imported"
+          ]
+        },
+        {
+          "id": "model_version",
+          "label": "模型/工具版本",
+          "type": "string",
+          "max": 128
+        },
+        {
+          "id": "language",
+          "label": "语言",
+          "type": "string",
+          "max": 32,
+          "default": "zh"
+        },
+        {
+          "id": "cer",
+          "label": "字符错误率 CER",
+          "type": "float"
+        },
+        {
+          "id": "word_count",
+          "label": "实读字数",
+          "type": "int"
+        },
+        {
+          "id": "state",
+          "label": "状态",
+          "type": "enum",
+          "options": [
+            "候选",
+            "已核对",
+            "已冻结"
+          ],
+          "default": "候选"
+        }
+      ]
+    },
+    {
+      "id": "Utterance",
+      "label": "话语片段",
+      "fields": [
+        {
+          "id": "start_s",
+          "label": "起始秒",
+          "type": "float",
+          "required": true
+        },
+        {
+          "id": "end_s",
+          "label": "结束秒",
+          "type": "float",
+          "required": true
+        },
+        {
+          "id": "speaker_role",
+          "label": "说话人角色",
+          "type": "enum",
+          "options": [
+            "teacher",
+            "student",
+            "unknown"
+          ],
+          "required": true,
+          "default": "unknown"
+        },
+        {
+          "id": "text",
+          "label": "文本",
+          "type": "text"
+        },
+        {
+          "id": "track",
+          "label": "来源轨",
+          "type": "string",
+          "max": 64
+        }
+      ]
+    },
+    {
+      "id": "Segment",
+      "label": "互斥时段",
+      "comment": "同一维度下的时段必须两两不重叠（AX09）。音频 A 的聚焦维度用它算 E=R+O+M；视频活动时间轴同构。",
+      "fields": [
+        {
+          "id": "dimension",
+          "label": "维度",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "focus",
+            "activity",
+            "speech"
+          ]
+        },
+        {
+          "id": "label",
+          "label": "类别",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "R",
+            "O",
+            "M",
+            "E"
+          ]
+        },
+        {
+          "id": "start_s",
+          "label": "起始秒",
+          "type": "float",
+          "required": true
+        },
+        {
+          "id": "end_s",
+          "label": "结束秒",
+          "type": "float",
+          "required": true
+        },
+        {
+          "id": "note",
+          "label": "说明",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "Evidence",
+      "label": "证据片段",
+      "comment": "一切等级判定都必须落到带时码的证据上，否则只能记 pending。",
+      "fields": [
+        {
+          "id": "evidence_code",
+          "label": "证据编号",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "start_s",
+          "label": "起始秒",
+          "type": "float",
+          "required": true
+        },
+        {
+          "id": "end_s",
+          "label": "结束秒",
+          "type": "float",
+          "required": true
+        },
+        {
+          "id": "kind",
+          "label": "证据类型",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "audio_clip",
+            "frame",
+            "ocr",
+            "slide",
+            "transcript_span"
+          ]
+        },
+        {
+          "id": "target_kind",
+          "label": "指向类型",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "objective",
+            "checkpoint",
+            "indicator"
+          ]
+        },
+        {
+          "id": "criterion",
+          "label": "判据",
+          "type": "text"
+        },
+        {
+          "id": "verdict",
+          "label": "判定",
+          "type": "enum",
+          "options": [
+            "support",
+            "partial",
+            "absent",
+            "conflict",
+            "pending"
+          ],
+          "default": "pending"
+        },
+        {
+          "id": "grade",
+          "label": "等级",
+          "type": "float"
+        },
+        {
+          "id": "reviewer",
+          "label": "复核者",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "note",
+          "label": "说明",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "IndicatorResult",
+      "label": "指标结果",
+      "comment": "availability 是结论不是缺失：scored / interval / not_observed / pending_review / not_applicable / zero_denominator，各自含义不同，不得互相替代。",
+      "fields": [
+        {
+          "id": "domain",
+          "label": "评价域",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "video",
+            "audio"
+          ]
+        },
+        {
+          "id": "indicator_code",
+          "label": "指标编号",
+          "type": "string",
+          "required": true,
+          "max": 16
+        },
+        {
+          "id": "availability",
+          "label": "可用性",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "scored",
+            "interval",
+            "not_observed",
+            "pending_review",
+            "not_applicable",
+            "zero_denominator"
+          ]
+        },
+        {
+          "id": "raw_value",
+          "label": "原始量 x",
+          "type": "float"
+        },
+        {
+          "id": "raw_unit",
+          "label": "原始量单位",
+          "type": "string",
+          "max": 32
+        },
+        {
+          "id": "score",
+          "label": "分项分 S",
+          "type": "float"
+        },
+        {
+          "id": "interval_l",
+          "label": "区间下界",
+          "type": "float"
+        },
+        {
+          "id": "interval_u",
+          "label": "区间上界",
+          "type": "float"
+        },
+        {
+          "id": "coverage_note",
+          "label": "覆盖说明",
+          "type": "text"
+        },
+        {
+          "id": "empty_reason",
+          "label": "空值原因",
+          "type": "text"
+        },
+        {
+          "id": "gate_state",
+          "label": "门禁状态",
+          "type": "enum",
+          "options": [
+            "pass",
+            "blocked",
+            "partial",
+            "not_applicable"
+          ],
+          "default": "pass"
+        },
+        {
+          "id": "detail",
+          "label": "明细",
+          "type": "json"
+        },
+        {
+          "id": "computed_by",
+          "label": "计算来源",
+          "type": "string",
+          "max": 64
+        }
+      ]
+    },
+    {
+      "id": "InputValue",
+      "label": "观测输入",
+      "comment": "指标的各子变量在此登记（按 场次+方案+指标+变量 唯一）。source=system 由计算引擎写入，manual 由人录入。",
+      "fields": [
+        {
+          "id": "indicator_code",
+          "label": "指标编号",
+          "type": "string",
+          "required": true,
+          "max": 16
+        },
+        {
+          "id": "domain",
+          "label": "所属方案",
+          "type": "enum",
+          "options": [
+            "video",
+            "audio"
+          ],
+          "required": false,
+          "default": "video",
+          "comment": "同一编号在视频/音频两方案里指不同指标，必须带域才不会串号"
+        },
+        {
+          "id": "var",
+          "label": "子变量",
+          "type": "string",
+          "required": true,
+          "max": 32
+        },
+        {
+          "id": "value",
+          "label": "数值",
+          "type": "float"
+        },
+        {
+          "id": "grade",
+          "label": "等级（0/0.5/1）",
+          "type": "float"
+        },
+        {
+          "id": "unit",
+          "label": "单位",
+          "type": "string",
+          "max": 32
+        },
+        {
+          "id": "source",
+          "label": "来源",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "manual",
+            "system",
+            "imported"
+          ],
+          "default": "manual"
+        },
+        {
+          "id": "note",
+          "label": "说明",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "Evaluation",
+      "label": "评价结果",
+      "comment": "同时给出分项、覆盖率 C、加权部分和 W 与等级；C 不达线时只报分项，不给等级。",
+      "fields": [
+        {
+          "id": "evaluation_code",
+          "label": "评价编号",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "domain",
+          "label": "评价域",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "video",
+            "audio"
+          ]
+        },
+        {
+          "id": "scheme_version",
+          "label": "方案版本",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "paramset_version",
+          "label": "参数集版本",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "coverage_c",
+          "label": "覆盖率 C",
+          "type": "float"
+        },
+        {
+          "id": "total_w",
+          "label": "加权部分和 W",
+          "type": "float"
+        },
+        {
+          "id": "grade",
+          "label": "等级",
+          "type": "enum",
+          "options": [
+            "优秀",
+            "良好",
+            "合格",
+            "待改进",
+            "不予评级",
+            "归一化",
+            "无等级"
+          ]
+        },
+        {
+          "id": "interval_l",
+          "label": "总分区间下界",
+          "type": "float"
+        },
+        {
+          "id": "interval_u",
+          "label": "总分区间上界",
+          "type": "float"
+        },
+        {
+          "id": "short_board",
+          "label": "短板",
+          "type": "json"
+        },
+        {
+          "id": "rollup",
+          "label": "汇总明细",
+          "type": "json"
+        },
+        {
+          "id": "conclusion",
+          "label": "结论",
+          "type": "text"
+        },
+        {
+          "id": "status",
+          "label": "状态",
+          "type": "enum",
+          "options": [
+            "草稿",
+            "已发布",
+            "已撤回"
+          ],
+          "default": "草稿"
+        }
+      ]
+    },
+    {
+      "id": "ReviewTask",
+      "label": "复核任务",
+      "comment": "初评与复核必须分离（AX10）。",
+      "fields": [
+        {
+          "id": "indicator_code",
+          "label": "指标编号",
+          "type": "string",
+          "required": true,
+          "max": 16
+        },
+        {
+          "id": "role",
+          "label": "角色",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "初评",
+            "复核",
+            "裁定"
+          ]
+        },
+        {
+          "id": "reviewer",
+          "label": "复核者",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "verdict",
+          "label": "结论",
+          "type": "enum",
+          "options": [
+            "同意",
+            "修正",
+            "分歧",
+            "退回"
+          ],
+          "default": "同意"
+        },
+        {
+          "id": "note",
+          "label": "意见",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "ParameterSet",
+      "label": "参数集",
+      "comment": "冻结后才能用于正式计分。工程初值必须在依据类型里如实标注。",
+      "fields": [
+        {
+          "id": "version",
+          "label": "版本号",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64
+        },
+        {
+          "id": "domain",
+          "label": "适用域",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "video",
+            "audio",
+            "global"
+          ]
+        },
+        {
+          "id": "basis_note",
+          "label": "依据说明",
+          "type": "text"
+        },
+        {
+          "id": "frozen",
+          "label": "是否冻结",
+          "type": "bool",
+          "default": false
+        },
+        {
+          "id": "payload",
+          "label": "参数内容",
+          "type": "json"
+        }
+      ]
+    },
+    {
+      "id": "IngestJob",
+      "label": "预处理作业",
+      "fields": [
+        {
+          "id": "step",
+          "label": "步骤",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "probe",
+            "audio_extract",
+            "resample",
+            "vad",
+            "frames",
+            "mask",
+            "roi",
+            "manifest",
+            "transcript"
+          ]
+        },
+        {
+          "id": "state",
+          "label": "状态",
+          "type": "enum",
+          "options": [
+            "排队",
+            "运行",
+            "完成",
+            "跳过",
+            "失败"
+          ],
+          "default": "排队"
+        },
+        {
+          "id": "message",
+          "label": "信息",
+          "type": "text"
+        },
+        {
+          "id": "output",
+          "label": "产物",
+          "type": "json"
+        }
+      ]
+    },
+    {
+      "id": "Capability",
+      "label": "能力声明",
+      "comment": "未实现的模型能力在这里如实声明，指标计算据此返回 not_applicable 而不是编造数值。",
+      "fields": [
+        {
+          "id": "code",
+          "label": "能力编号",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64
+        },
+        {
+          "id": "name",
+          "label": "能力名称",
+          "type": "string",
+          "required": true,
+          "max": 128
+        },
+        {
+          "id": "available",
+          "label": "是否可用",
+          "type": "bool",
+          "default": false
+        },
+        {
+          "id": "provider",
+          "label": "提供方",
+          "type": "string",
+          "max": 128
+        },
+        {
+          "id": "reason",
+          "label": "不可用原因",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "Term",
+      "label": "术语",
+      "comment": "术语消歧层：同一个词在不同文件里口径不同时，在这里给出唯一权威定义。",
+      "fields": [
+        {
+          "id": "term",
+          "label": "术语",
+          "type": "string",
+          "required": true,
+          "unique": true,
+          "max": 64
+        },
+        {
+          "id": "definition",
+          "label": "定义",
+          "type": "text",
+          "required": true
+        },
+        {
+          "id": "scope",
+          "label": "适用范围",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "resolves",
+          "label": "消解的歧义",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "id": "AuditEvent",
+      "label": "审计事件",
+      "fields": [
+        {
+          "id": "actor",
+          "label": "操作者",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "action",
+          "label": "动作",
+          "type": "string",
+          "required": true,
+          "max": 64
+        },
+        {
+          "id": "target_class",
+          "label": "目标类",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "target_id",
+          "label": "目标标识",
+          "type": "string",
+          "max": 64
+        },
+        {
+          "id": "detail",
+          "label": "详情",
+          "type": "json"
+        }
+      ]
+    }
+  ],
+  "relations": [
+    {
+      "id": "hasSession",
+      "label": "开设场次",
+      "domain": "Course",
+      "range": "Session",
+      "cardinality": "1..n",
+      "column": "course_id"
+    },
+    {
+      "id": "taughtBy",
+      "label": "由…授课",
+      "domain": "Session",
+      "range": "Teacher",
+      "cardinality": "1..1",
+      "column": "teacher_id"
+    },
+    {
+      "id": "hasParticipant",
+      "label": "包含参训者",
+      "domain": "Session",
+      "range": "Participant",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasObjective",
+      "label": "设定目标",
+      "domain": "Session",
+      "range": "Objective",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasCheckpoint",
+      "label": "包含检查点",
+      "domain": "Objective",
+      "range": "Checkpoint",
+      "cardinality": "1..n"
+    },
+    {
+      "id": "hasAsset",
+      "label": "包含媒体资产",
+      "domain": "Session",
+      "range": "MediaAsset",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasTranscript",
+      "label": "包含转写",
+      "domain": "MediaAsset",
+      "range": "Transcript",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasUtterance",
+      "label": "包含话语",
+      "domain": "Transcript",
+      "range": "Utterance",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasEvidence",
+      "label": "包含证据",
+      "domain": "Session",
+      "range": "Evidence",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "derivedFrom",
+      "label": "取自资产",
+      "domain": "Evidence",
+      "range": "MediaAsset",
+      "cardinality": "1..1"
+    },
+    {
+      "id": "supports",
+      "label": "支撑目标/检查点",
+      "domain": "Evidence",
+      "range": "Objective",
+      "cardinality": "0..1"
+    },
+    {
+      "id": "supportsCheckpoint",
+      "label": "支撑检查点",
+      "domain": "Evidence",
+      "range": "Checkpoint",
+      "cardinality": "0..1"
+    },
+    {
+      "id": "hasResult",
+      "label": "产生指标结果",
+      "domain": "Session",
+      "range": "IndicatorResult",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasInput",
+      "label": "登记观测输入",
+      "domain": "Session",
+      "range": "InputValue",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasSegment",
+      "label": "登记互斥时段",
+      "domain": "Session",
+      "range": "Segment",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "aboutIndicator",
+      "label": "关于指标",
+      "domain": "IndicatorResult",
+      "range": "Indicator",
+      "cardinality": "1..1"
+    },
+    {
+      "id": "evaluates",
+      "label": "评价对象（场次）",
+      "domain": "Evaluation",
+      "range": "Session",
+      "cardinality": "0..1",
+      "column": "session_id"
+    },
+    {
+      "id": "evaluatesCourse",
+      "label": "汇总到课程",
+      "domain": "Evaluation",
+      "range": "Course",
+      "cardinality": "0..1",
+      "column": "course_id"
+    },
+    {
+      "id": "usesParamSet",
+      "label": "使用参数集",
+      "domain": "Evaluation",
+      "range": "ParameterSet",
+      "cardinality": "1..1",
+      "column": "paramset_id"
+    },
+    {
+      "id": "hasReview",
+      "label": "包含复核",
+      "domain": "Session",
+      "range": "ReviewTask",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "hasJob",
+      "label": "包含预处理作业",
+      "domain": "MediaAsset",
+      "range": "IngestJob",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "declares",
+      "label": "声明能力",
+      "domain": "Capability",
+      "range": "Indicator",
+      "cardinality": "0..n"
+    },
+    {
+      "id": "audits",
+      "label": "审计对象",
+      "domain": "AuditEvent",
+      "range": "Session",
+      "cardinality": "0..1"
+    }
+  ],
+  "virtualClasses": [
+    {
+      "id": "Indicator",
+      "label": "指标",
+      "comment": "指标不是数据库表，由 conf/ontology/indicators.*.json 定义并装载为只读实例。"
+    }
+  ],
+  "axioms": [
+    {
+      "id": "AX01",
+      "label": "权重守恒",
+      "statement": "同一方案版本内各域可分项权重合计为 1.0000（容差 0.0005）。视频 A+B+C=1，音频 A+B=1（C1 不计权）。",
+      "on": "indicator_scheme"
+    },
+    {
+      "id": "AX02",
+      "label": "权重非负",
+      "statement": "任何指标权重 ≥ 0。",
+      "on": "indicator_scheme"
+    },
+    {
+      "id": "AX03",
+      "label": "缺测须有因",
+      "statement": "IndicatorResult 的 score 为空时必须给出非空 empty_reason，且 availability 不得为 scored。",
+      "on": "IndicatorResult"
+    },
+    {
+      "id": "AX04",
+      "label": "比例须有分母",
+      "statement": "比例型指标的 raw_value 必须有正分母；分母为零时记 zero_denominator，不得记 scored。",
+      "on": "IndicatorResult"
+    },
+    {
+      "id": "AX05",
+      "label": "区间有序",
+      "statement": "任何区间结果必须满足 interval_l ≤ interval_u，且都落在 [0,100]。",
+      "on": "IndicatorResult"
+    },
+    {
+      "id": "AX06",
+      "label": "门禁前置",
+      "statement": "gate_state=blocked 的指标不得有 score；只能给出 not_applicable 或 pending_review。",
+      "on": "IndicatorResult"
+    },
+    {
+      "id": "AX07",
+      "label": "证据须有时码",
+      "statement": "Evidence 必须有 start_s < end_s，且落在所属媒资时长之内（有已知时长时）。",
+      "on": "Evidence"
+    },
+    {
+      "id": "AX08",
+      "label": "证据须可溯源",
+      "statement": "Evidence 必须通过 derivedFrom 关联到至少一个 MediaAsset。",
+      "on": "Evidence"
+    },
+    {
+      "id": "AX09",
+      "label": "互斥片段不重叠",
+      "statement": "同一场次、同一维度（A 的 R/O/M，B1 的窗）下的互斥时段不得重叠，重叠即口径错误。",
+      "on": "Session"
+    },
+    {
+      "id": "AX10",
+      "label": "判定人分离",
+      "statement": "同一指标的初评人与复核人不得为同一人。",
+      "on": "ReviewTask"
+    },
+    {
+      "id": "AX11",
+      "label": "核查不门禁",
+      "statement": "违规言论核查项不参与权重、不阻断评分与发布；检测到候选即转人工审核，记 pending_review。",
+      "on": "indicator_scheme"
+    },
+    {
+      "id": "AX12",
+      "label": "覆盖不足不评级",
+      "statement": "覆盖率 C 低于方案阈值时只报分项与 W，grade 记不予评级；缺失项若全部为 not_applicable，可经归一化后评级并标注归一化。",
+      "on": "Evaluation"
+    },
+    {
+      "id": "AX13",
+      "label": "参数须标依据",
+      "statement": "每个评分参数必须带依据类型（文献实测 / 常模分位 / 工程初值 / 待标定 / 课时参数 / 项目口径）；工程初值与待标定不得表述为研究结论。",
+      "on": "indicator_scheme"
+    },
+    {
+      "id": "AX14",
+      "label": "目标须批准",
+      "statement": "Objective.approved=false 时，A 指标只能输出区间或待复核，不得输出点分。",
+      "on": "Objective"
+    },
+    {
+      "id": "AX15",
+      "label": "原片不随派生删除",
+      "statement": "origin=in_place 的媒体资产不得由系统的删除接口移除文件，只允许解除登记。",
+      "on": "MediaAsset"
+    },
+    {
+      "id": "AX16",
+      "label": "评价对象唯一",
+      "statement": "一条 Evaluation 的 session_id 与 course_id 恰有一个非空：场次级评价不写 course_id，课程级汇总不写 session_id。",
+      "on": "Evaluation"
+    },
+    {
+      "id": "AX17",
+      "label": "汇总不越级合成",
+      "statement": "课程级汇总按评价域分别计算（视频 W、音频 P 各自成一条），不得把不同域的分数合成为一个课程总分。",
+      "on": "Evaluation"
+    }
+  ],
+  "actions": [
+    {
+      "id": "register_session",
+      "label": "建档场次",
+      "pre": [
+        "course 存在",
+        "planned_span_s > 0"
+      ],
+      "post": [
+        "AuditEvent 记录"
+      ]
+    },
+    {
+      "id": "attach_asset",
+      "label": "挂载媒资",
+      "pre": [
+        "文件存在",
+        "session 存在"
+      ],
+      "post": [
+        "abox 关系 hasAsset"
+      ]
+    },
+    {
+      "id": "run_preprocess",
+      "label": "执行本地预处理",
+      "pre": [
+        "asset 已登记",
+        "ffmpeg 或内置解码可用"
+      ],
+      "post": [
+        "IngestJob 落库",
+        "派生资产生成"
+      ]
+    },
+    {
+      "id": "import_transcript",
+      "label": "导入转写",
+      "pre": [
+        "asset 含音轨",
+        "时码单调"
+      ],
+      "post": [
+        "Utterance 落库"
+      ]
+    },
+    {
+      "id": "compute_evaluation",
+      "label": "计算评价",
+      "pre": [
+        "参数集已冻结",
+        "场次分母已冻结"
+      ],
+      "post": [
+        "IndicatorResult 落库",
+        "Evaluation 落库"
+      ]
+    },
+    {
+      "id": "review_indicator",
+      "label": "复核指标",
+      "pre": [
+        "初评已存在",
+        "复核人≠初评人"
+      ],
+      "post": [
+        "ReviewTask 落库"
+      ]
+    },
+    {
+      "id": "adjudicate_evidence",
+      "label": "裁定证据",
+      "pre": [
+        "证据含时码",
+        "存在分歧记录"
+      ],
+      "post": [
+        "Evidence.verdict 更新",
+        "审计留痕"
+      ]
+    },
+    {
+      "id": "publish_evaluation",
+      "label": "发布评价",
+      "pre": [
+        "AX03/AX05/AX06 通过",
+        "C 达阈值或已标注不评级"
+      ],
+      "post": [
+        "Evaluation.status=已发布"
+      ]
+    },
+    {
+      "id": "withdraw_evaluation",
+      "label": "撤回评价",
+      "pre": [
+        "status=已发布"
+      ],
+      "post": [
+        "status=已撤回",
+        "保留历史"
+      ]
+    },
+    {
+      "id": "register_course",
+      "label": "建档课程",
+      "pre": [
+        "course_code 由系统生成（KC-YYYY-NNNN，含软删行不重用）",
+        "课程名称非空"
+      ],
+      "post": [
+        "Course 落库",
+        "可挂载多个场次"
+      ]
+    },
+    {
+      "id": "rollup_course",
+      "label": "课程整体汇总",
+      "pre": [
+        "课程下至少 1 场有场次级评价",
+        "参数集已冻结"
+      ],
+      "post": [
+        "按域各落一条 Evaluation（带 course_id）",
+        "不合成跨域总分（AX17）"
+      ]
+    }
+  ]
+}

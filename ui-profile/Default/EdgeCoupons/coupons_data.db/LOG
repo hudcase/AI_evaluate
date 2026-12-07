@@ -1,6 +1,0 @@
-2026/11/15-21:32:25.064 49f0 Reusing MANIFEST D:\mycode_github\AI_evaluate\ui-profile\Default\EdgeCoupons/coupons_data.db/MANIFEST-000001
-2026/11/15-21:32:25.065 49f0 Recovering log #3
-2026/11/15-21:32:25.065 49f0 Reusing old log D:\mycode_github\AI_evaluate\ui-profile\Default\EdgeCoupons/coupons_data.db/000003.log 
-2026/11/15-21:32:25.099 1290 Level-0 table #5: started
-2026/11/15-21:32:25.104 1290 Level-0 table #5: 700723 bytes OK
-2026/11/15-21:32:25.105 1290 Delete type=0 #3

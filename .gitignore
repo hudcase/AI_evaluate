@@ -1,0 +1,27 @@
+# 运行产物（不随代码走，但换机器时要一起拷：见 docs/06 §6）
+data/
+
+# 随包二进制（体积大，git 里不放；由 _internal/install_tools.py 与 runtime 补齐）
+runtime/
+vendor/ffmpeg/
+vendor/cv2/
+vendor/numpy/
+vendor/numpy.libs/
+vendor/models/
+
+# 派生物、日志、浏览器 profile
+*.log
+ui-profile/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+~$*

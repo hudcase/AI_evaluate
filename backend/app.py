@@ -1,151 +1,883 @@
-"""app.py — 后端入口
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""app.py — HTTP 入口
 
-一条命令同时提供两件事：
-  /api/*   REST 接口（契约见 docs/接口约定.md）
-  其余     托管 frontend/ 静态文件（这样评审现场只跑一个进程）
+路由分四组：
+  /api/ontology/*   本体：装载、浏览、校验、术语、指标、子图
+  /api/entities/*   本体驱动的通用建档与增删查改（类名来自本体）
+  /api/sessions/*   业务动作：预处理、转写、录入、评价、复核、发布、清单
+  /api/db/*         数据库（只读查看 + 表说明 + 语句查看；不提供用户写 SQL）
 
-用法：
-  python backend/app.py                 # 8000 端口，同时托管前端
-  python backend/app.py --port 8100
-  python backend/app.py --seed-demo     # 首次启动灌一份演示数据
-  python backend/app.py --reset-db      # 清库重建（演示用，会删掉 data/eval.db）
-
-设计上刻意不用框架：一个路由表、一个 handler 类、九个模块，读代码就能看完，
-不依赖 pip 也就不会有"评审机器上装不上"的问题。
+启动：python backend/app.py   （或 launcher.py web）
 """
-import argparse
 import json
+import logging
 import os
-import re
 import sys
+import time
 import traceback
-import uuid
-import webbrowser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-if BASE not in sys.path:
-    sys.path.insert(0, BASE)
+BACKEND = os.path.dirname(os.path.abspath(__file__))
+if BACKEND not in sys.path:
+    sys.path.insert(0, BACKEND)
 
-import config          # noqa: E402
-import db              # noqa: E402
-import errors          # noqa: E402
-import http_kit        # noqa: E402
-import util            # noqa: E402
+import config  # noqa: E402
+import db  # noqa: E402
+import repo  # noqa: E402
+from errors import AppError, bad_request, not_found  # noqa: E402
+from http_kit import Request, Response, Router, fail, file_response, ok  # noqa: E402
+from ontology import catalog, ddl, loader, validator  # noqa: E402
+from services import evaluate, ingest, seed  # noqa: E402
+from services import cloud as cloud_svc  # noqa: E402
+from services import media as media_svc  # noqa: E402
+from services import state as state_svc  # noqa: E402
 
-from modules import m1_courses, m2_media, m3_governance, m4_gateway   # noqa: E402
-from modules import m5_indicators, m6_fusion, m7_report, m8_import, m9_desktop, system  # noqa: E402
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s %(levelname)s %(message)s',
+    handlers=[logging.FileHandler(os.path.join(config.LOG_DIR, 'app.log'), encoding='utf-8'),
+              logging.StreamHandler()],
+)
+log = logging.getLogger('onto')
 
+# 建表状态：MySQL 没起来时不要让整个进程崩掉——服务照样起，health 如实报错，
+# 前端给提示；否则双击启动时窗口一闪就没了，用户只看到"打不开"。
+DB_STATE = {'schema_ready': False, 'error': None, 'checked_at': 0.0}
+_SCHEMA_RETRY_GAP = 5.0  # 失败后至少隔 5 秒再试，避免每请求都去打数据库
 
-# ---------------------------------------------------------------- 路由表
-
-ROUTES = []
-
-
-def route(method, pattern, handler, status=200):
-    ROUTES.append((method, re.compile('^' + pattern + '$'), handler, status))
-
-
-def _p(name):
-    return r'(?P<%s>[^/]+)' % name
-
-
-# 系统
-route('GET', r'/api/health', lambda req: system.health())
-route('GET', r'/api/overview', lambda req: system.overview())
-
-# M1 建档
-route('GET', r'/api/courses', lambda req: m1_courses.list_courses(
-    req.q_int('page', 1), req.q_int('size', 20), req.q('q')))
-route('POST', r'/api/courses', lambda req: m1_courses.create_course(req.json()), status=201)
-route('GET', r'/api/courses/' + _p('cid'), lambda req, cid: m1_courses.get_course(cid))
-route('DELETE', r'/api/courses/' + _p('cid'), lambda req, cid: m1_courses.delete_course(
-    cid, req.q('confirm')))
-
-# 批量入库（前端入口，与 tools/import.py 的 manifest 同构）
-route('POST', r'/api/import', lambda req: m8_import.import_batch(req.json()), status=201)
-route('GET', r'/api/sessions', lambda req: m1_courses.list_sessions(
-    req.q('course_id'), req.q_int('page', 1), req.q_int('size', 20)))
-route('POST', r'/api/sessions', lambda req: m1_courses.create_session(req.json()), status=201)
-route('GET', r'/api/sessions/' + _p('sid'), lambda req, sid: m1_courses.get_session(sid))
-
-# M2 数据接入
-route('GET', r'/api/sessions/' + _p('sid') + r'/media', lambda req, sid: m2_media.list_media(sid))
-route('DELETE', r'/api/sessions/' + _p('sid') + r'/media', lambda req, sid: m2_media.delete_media(
-    sid, req.q('scope', 'raw'), req.q('confirm')))
-# 逐条删除（删完该 slot 可立即重新登记）；purge=true 才连外部就地登记的原文件一起删
-route('DELETE', r'/api/sessions/' + _p('sid') + r'/media/' + _p('aid'),
-      lambda req, sid, aid: m2_media.delete_asset(sid, aid, req.q('confirm'), req.q('purge')))
-
-# M3 数据治理
-route('POST', r'/api/sessions/' + _p('sid') + r'/preprocess',
-      lambda req, sid: m3_governance.preprocess(sid, req.json()), status=202)
-route('GET', r'/api/sessions/' + _p('sid') + r'/tasks', lambda req, sid: m3_governance.list_tasks(
-    sid, req.q('kind', 'preprocess'), req.q_int('limit', 20)))
-route('GET', r'/api/tasks/' + _p('tid'), lambda req, tid: m3_governance.get_task(tid))
-route('GET', r'/api/sessions/' + _p('sid') + r'/qc', lambda req, sid: m3_governance.get_qc(sid))
-route('GET', r'/api/sessions/' + _p('sid') + r'/assets', lambda req, sid: m3_governance.get_assets(sid))
-
-# M4 模型网关
-route('GET', r'/api/sessions/' + _p('sid') + r'/ai-calls', lambda req, sid: m4_gateway.list_calls(sid))
-route('POST', r'/ai/' + _p('cap'), lambda req, cap: m4_gateway.ai_call(cap, req.json()))
-
-# M5 指标计算
-route('GET', r'/api/indicators', lambda req: m5_indicators.get_indicators())
-route('PUT', r'/api/indicators', lambda req: m5_indicators.put_indicators(req.json()))
-route('GET', r'/api/sessions/' + _p('sid') + r'/observations',
-      lambda req, sid: m5_indicators.get_observations(sid))
-route('POST', r'/api/sessions/' + _p('sid') + r'/observations',
-      lambda req, sid: m5_indicators.post_observation(sid, req.json()), status=201)
-route('POST', r'/api/sessions/' + _p('sid') + r'/score',
-      lambda req, sid: m5_indicators.rescore(sid, req.json()))
-
-# M6 合成与一致性
-route('GET', r'/api/sessions/' + _p('sid') + r'/evaluation',
-      lambda req, sid: m6_fusion.compute(sid, persist=True))
-route('GET', r'/api/sessions/' + _p('sid') + r'/vb1-series',
-      lambda req, sid: m6_fusion.vb1_series(sid))
-
-# M7 报告与审计
-route('GET', r'/api/audit', lambda req: m7_report.list_audit(
-    req.q_int('page', 1), req.q_int('size', 50)))
-
-# 桌面端能力（原生对话框、目录扫描、退出）。Web 模式下这些接口回 enabled=false，
-# 前端据此隐藏原生按钮，不会出现"点了没反应"。
-route('GET', r'/api/desktop/info', lambda req: m9_desktop.info())
-route('GET', r'/api/desktop/ping', lambda req: m9_desktop.ping())
-route('POST', r'/api/desktop/bye', lambda req: m9_desktop.bye(req.json()))
-route('POST', r'/api/desktop/dialog/folder', lambda req: m9_desktop.pick_folder(req.json()))
-route('POST', r'/api/desktop/dialog/files', lambda req: m9_desktop.pick_files(req.json()))
-route('POST', r'/api/desktop/dialog/save', lambda req: m9_desktop.pick_save(req.json()))
-route('POST', r'/api/desktop/reveal', lambda req: m9_desktop.reveal(req.json()))
-route('POST', r'/api/desktop/scan', lambda req: m9_desktop.scan(req.json()))
-route('POST', r'/api/desktop/save-report', lambda req: m9_desktop.save_report(req.json()))
-route('POST', r'/api/desktop/quit', lambda req: m9_desktop.quit_app(req.json()))
+ROUTER = Router()
 
 
-# ---------------------------------------------------------------- Handler
+def route(method, pattern):
+    def deco(fn):
+        ROUTER.add(method, pattern, fn)
+        return fn
+    return deco
+
+
+# ============ 基础 ============
+@route('GET', '/api/health')
+def health(req, p):
+    onto = loader.get()
+    ff, ffsrc = config.find_ffmpeg()
+    info = {'app': 'OntoEval', 'version': onto.version, 'pid': os.getpid(),
+            'db': db.info(), 'ffmpeg': bool(ff), 'ffmpeg_source': ffsrc,
+            'data_dir': config.DATA_DIR, 'paramset_version': onto.paramset_version,
+            'schemes': {d: s['scheme_version'] for d, s in onto.schemes.items()},
+            'counts': onto.summary()['counts']}
+    try:
+        db.ping()
+        info['db']['ok'] = True
+        ensure_schema()
+    except Exception as exc:
+        info['db']['ok'] = False
+        info['db']['error'] = str(exc)
+        info['db']['fix'] = '启动 MySQL：backend/tools/mysql_ctl.py start'
+    info['db']['schema_ready'] = bool(DB_STATE['schema_ready'])
+    if not DB_STATE['schema_ready'] and DB_STATE['error']:
+        info['db']['schema_error'] = DB_STATE['error']
+    return ok(info)
+
+
+@route('GET', '/api/capabilities')
+def caps(req, p):
+    return ok(capabilities_matrix())
+
+
+def capabilities_matrix():
+    from perception import capabilities
+    return capabilities.matrix()
+
+
+# ============ 本体 ============
+@route('GET', '/api/ontology')
+def ont(req, p):
+    onto = loader.get()
+    return ok({
+        'summary': onto.summary(),
+        'classes': [{'id': c['id'], 'label': c['label'], 'parent': c.get('parent'),
+                     'comment': c.get('comment'), 'table': onto.table(c['id']),
+                     'field_count': len(c.get('fields') or []),
+                     'fields': c.get('fields') or []} for c in onto.tbox['classes']],
+        'virtual': list(onto.virtual.values()),
+        'relations': onto.relations,
+        'axioms': list(onto.axioms.values()),
+        'actions': list(onto.actions.values()),
+        'params': onto.params,
+        'terms': onto.terms.get('terms', []),
+        'schemes': {d: {'scheme_version': sc['scheme_version'],
+                        'indicator_count': len(sc['indicators']),
+                        'scored_count': sum(1 for i in sc['indicators'] if float(i.get('weight') or 0) > 0),
+                        'check_count': sum(1 for i in sc['indicators'] if not float(i.get('weight') or 0)),
+                        'excluded_count': len(sc.get('excluded') or [])}
+                    for d, sc in onto.schemes.items()},
+    })
+
+
+@route('GET', '/api/ontology/classes/{cid}')
+def ont_class(req, p):
+    onto = loader.get()
+    c = onto.class_or_fail(p['cid'])
+    return ok({'class': c, 'table': onto.table(c['id']),
+               'relations_in': [r for r in onto.relations if r['range'] == c['id']],
+               'relations_out': [r for r in onto.relations if r['domain'] == c['id']],
+               'stored': [{'column': col, 'relation': rel, 'direction': d, 'target': o}
+                          for col, rel, d, o in onto.stored_relations(c['id'])],
+               'count': repo.count(c['id'])})
+
+
+@route('GET', '/api/ontology/indicators')
+def ont_ind(req, p):
+    onto = loader.get()
+    d = req.q('domain')
+    if d:
+        return ok({'domain': d, 'scheme': onto.scheme(d)})
+    return ok({'schemes': onto.schemes, 'params': onto.params})
+
+
+@route('GET', '/api/ontology/terms')
+def ont_terms(req, p):
+    return ok({'version': loader.get().terms.get('version'),
+               'terms': loader.get().terms.get('terms', [])})
+
+
+@route('GET', '/api/ontology/validate')
+def ont_validate(req, p):
+    return ok(validator.check_all(req.q('session')))
+
+
+@route('GET', '/api/ontology/graph')
+def ont_graph(req, p):
+    cid = req.q('class')
+    rid = req.q('id')
+    if not cid or not rid:
+        raise bad_request('需要 class 与 id 参数')
+    return ok(repo.graph(cid, rid, depth=req.q_int('depth', 1)))
+
+
+@route('POST', '/api/ontology/reload')
+def ont_reload(req, p):
+    onto = loader.reload()
+    return ok({'reloaded': True, 'version': onto.version})
+
+
+# ============ 通用 CRUD ============
+@route('GET', '/api/entities/{cid}')
+def ent_list(req, p):
+    cid = p['cid']
+    onto = loader.get()
+    onto.class_or_fail(cid)
+    filters = {k: v for k, v in req.query.items() if k not in ('limit', 'offset', 'order')}
+    limit = max(1, min(req.q_int('limit', 50), 500))
+    offset = max(0, req.q_int('offset', 0))
+    rows = repo.list_(cid, filters, order=req.q('order'), limit=limit, offset=offset)
+    return ok({'class': cid, 'table': onto.table(cid), 'total': repo.count(cid, filters),
+               'limit': limit, 'offset': offset, 'rows': rows})
+
+
+@route('POST', '/api/entities/{cid}')
+def ent_create(req, p):
+    return ok(repo.create(p['cid'], req.json, config.AUDIT_ACTOR))
+
+
+@route('GET', '/api/entities/{cid}/{rid}')
+def ent_get(req, p):
+    row = repo.get(p['cid'], p['rid'])
+    if not row:
+        raise not_found('对象不存在')
+    return ok(row)
+
+
+@route('PUT', '/api/entities/{cid}/{rid}')
+def ent_update(req, p):
+    return ok(repo.update(p['cid'], p['rid'], req.json, config.AUDIT_ACTOR))
+
+
+@route('PATCH', '/api/entities/{cid}/{rid}')
+def ent_patch(req, p):
+    return ok(repo.update(p['cid'], p['rid'], req.json, config.AUDIT_ACTOR))
+
+
+@route('DELETE', '/api/entities/{cid}/{rid}')
+def ent_delete(req, p):
+    return ok(repo.delete(p['cid'], p['rid'], config.AUDIT_ACTOR, hard=req.q_bool('hard')))
+
+
+@route('GET', '/api/entities/{cid}/{rid}/graph')
+def ent_graph(req, p):
+    return ok(repo.graph(p['cid'], p['rid'], depth=req.q_int('depth', 1)))
+
+
+# ============ 场次业务 ============
+def _session_or_404(sid):
+    s = repo.get('Session', sid)
+    if not s:
+        raise not_found('场次不存在：%s' % sid)
+    return s
+
+
+@route('GET', '/api/sessions')
+def sess_list(req, p):
+    state_svc.refresh_all()
+    filters = {k: v for k, v in req.query.items() if k not in ('limit', 'offset')}
+    rows = repo.list_('Session', filters, order='session_date DESC', limit=min(req.q_int('limit', 50), 200))
+    out = []
+    for s in rows:
+        evs = repo.list_('Evaluation', {'session_id': s['id']}, limit=10)
+        out.append(dict(s, evaluations=[{'domain': e['domain'], 'coverage_c': e['coverage_c'],
+                                         'total_w': e['total_w'], 'grade': e['grade'],
+                                         'status': e['status']} for e in evs]))
+    return ok({'rows': out, 'total': repo.count('Session', filters)})
+
+
+@route('GET', '/api/sessions/{sid}/overview')
+def sess_overview(req, p):
+    sid = p['sid']
+    state_svc.refresh_all()
+    s = _session_or_404(sid)
+    assets = repo.related('Session', sid, 'hasAsset')
+    objs = repo.related('Session', sid, 'hasObjective')
+    for o in objs:
+        o['checkpoints'] = repo.related('Objective', o['id'], 'hasCheckpoint')
+    results = repo.list_('IndicatorResult', {'session_id': sid}, limit=200)
+    evs = repo.list_('Evaluation', {'session_id': sid}, limit=10)
+    return ok({
+        'session': s,
+        'course': repo.get('Course', s.get('course_id')) if s.get('course_id') else None,
+        'teacher': repo.get('Teacher', s.get('teacher_id')) if s.get('teacher_id') else None,
+        'assets': assets, 'objectives': objs,
+        'results': evaluate.annotate(results), 'evaluations': evs,
+        'participants': repo.count('Participant', {'session_id': sid}),
+        'evidence': repo.count('Evidence', {'session_id': sid}),
+        'reviews': repo.list_('ReviewTask', {'session_id': sid}, limit=50),
+    })
+
+
+@route('GET', '/api/sessions/{sid}/readiness')
+def sess_ready(req, p):
+    d = req.q('domain', 'video')
+    return ok(evaluate.readiness(p['sid'], d))
+
+
+@route('POST', '/api/sessions/{sid}/evaluate')
+def sess_eval(req, p):
+    body = req.json
+    domain = body.get('domain')
+    if domain not in ('video', 'audio'):
+        raise bad_request('domain 只能是 video 或 audio')
+    return ok(evaluate.evaluate_session(p['sid'], domain, config.AUDIT_ACTOR, persist=True))
+
+
+@route('GET', '/api/sessions/{sid}/results')
+def sess_results(req, p):
+    sid = p['sid']
+    _session_or_404(sid)
+    filters = {'session_id': sid}
+    if req.q('domain'):
+        filters['domain'] = req.q('domain')
+    rows = repo.list_('IndicatorResult', filters, limit=200)
+    evs = repo.list_('Evaluation', {'session_id': sid}, limit=10)
+    return ok({'results': evaluate.annotate(rows), 'evaluations': evs})
+
+
+@route('POST', '/api/sessions/{sid}/inputs')
+def sess_input(req, p):
+    body = req.json
+    code = body.get('indicator_code')
+    var = body.get('var')
+    if not code or not var:
+        raise bad_request('需要 indicator_code 与 var')
+    sid = p['sid']
+    domain = body.get('domain') or req.q('domain') or ''
+    _session_or_404(sid)
+    payload = {'session_id': sid, 'domain': domain, 'indicator_code': code, 'var': var,
+               'value': body.get('value'), 'unit': body.get('unit'),
+               'source': body.get('source') or 'manual', 'note': body.get('note')}
+    exist = db.one('SELECT id FROM e_input_value WHERE session_id=%s AND domain=%s '
+                   'AND indicator_code=%s AND var=%s AND deleted_at IS NULL',
+                   (sid, domain, code, var))
+    if exist:
+        return ok(repo.update('InputValue', exist['id'], payload, config.AUDIT_ACTOR))
+    return ok(repo.create('InputValue', payload, config.AUDIT_ACTOR))
+
+
+@route('POST', '/api/sessions/{sid}/inputs/bulk')
+def sess_input_bulk(req, p):
+    body = req.json
+    code = body.get('indicator_code')
+    values = body.get('values') or {}
+    if not code or not isinstance(values, dict):
+        raise bad_request('需要 indicator_code 与 values 对象')
+    sid = p['sid']
+    domain = body.get('domain') or req.q('domain') or ''
+    out = []
+    for var, v in values.items():
+        out.append(_upsert_input(sid, domain, code, var, v,
+                                 body.get('source') or 'manual', body.get('note')))
+    return ok({'saved': out})
+
+
+def _upsert_input(sid, domain, code, var, value, source, note=None):
+    exist = db.one('SELECT id FROM e_input_value WHERE session_id=%s AND domain=%s '
+                   'AND indicator_code=%s AND var=%s AND deleted_at IS NULL',
+                   (sid, domain, code, var))
+    payload = {'session_id': sid, 'domain': domain, 'indicator_code': code, 'var': var,
+               'value': value, 'source': source, 'note': note}
+    if exist:
+        repo.update('InputValue', exist['id'], {'value': value, 'source': source, 'note': note}, config.AUDIT_ACTOR)
+        return exist['id']
+    return repo.create('InputValue', payload, config.AUDIT_ACTOR)['id']
+
+
+@route('GET', '/api/sessions/{sid}/inputs')
+def sess_inputs(req, p):
+    filters = {'session_id': p['sid']}
+    if req.q('domain'):
+        filters['domain'] = req.q('domain')
+    if req.q('indicator'):
+        filters['indicator_code'] = req.q('indicator')
+    return ok({'rows': repo.list_('InputValue', filters, limit=500)})
+
+
+@route('POST', '/api/sessions/{sid}/assets/{aid}/preprocess')
+def sess_preprocess(req, p):
+    body = req.json or {}
+    return ok(ingest.run(p['sid'], p['aid'], body.get('steps'), config.AUDIT_ACTOR,
+                         force=bool(body.get('force'))))
+
+
+@route('POST', '/api/sessions/{sid}/assets/{aid}/transcript')
+def sess_transcript(req, p):
+    sid, aid = p['sid'], p['aid']
+    asset = repo.get('MediaAsset', aid)
+    if not asset:
+        raise not_found('媒体资产不存在')
+    body = req.json
+    text = body.get('text')
+    if not text and body.get('path'):
+        with open(body['path'], 'r', encoding='utf-8') as f:
+            text = f.read()
+    if not text:
+        raise bad_request('需要 text 或 path')
+    try:
+        from perception import transcript as pt
+        res = pt.ingest(asset, text, source=body.get('source') or 'imported',
+                        fmt=body.get('format'), model_version=body.get('model_version') or '',
+                        actor=config.AUDIT_ACTOR, state=body.get('state') or '候选')
+    except ValueError as exc:
+        raise bad_request(str(exc))
+    repo.update('Session', sid, {}, config.AUDIT_ACTOR)
+    return ok(res)
+
+
+@route('GET', '/api/sessions/{sid}/manifest')
+def sess_manifest(req, p):
+    return ok(ingest.manifest(p['sid'], config.AUDIT_ACTOR))
+
+
+@route('POST', '/api/sessions/{sid}/roi/approve')
+def sess_roi(req, p):
+    sid = p['sid']
+    body = req.json
+    aid = body.get('asset_id')
+    assets = [repo.get('MediaAsset', aid)] if aid else repo.related('Session', sid, 'hasAsset')
+    done = []
+    for a in assets:
+        if not a or a.get('kind') != 'video':
+            continue
+        roi_dir = os.path.join(config.DERIVED_DIR, a.get('asset_code') or a['id'], 'roi')
+        path = frames_approve(roi_dir, bool(body.get('confirmed')), config.AUDIT_ACTOR, body.get('note', ''))
+        done.append({'asset': a['asset_code'], 'confirmed': bool(body.get('confirmed')), 'file': path})
+    repo.audit(config.AUDIT_ACTOR, 'roi_approve', 'Session', sid,
+               {'confirmed': bool(body.get('confirmed')), 'assets': len(done)})
+    return ok({'assets': done})
+
+
+def frames_approve(roi_dir, confirmed, actor, note):
+    from perception import frames
+    return frames.approve_roi(roi_dir, confirmed, actor, note)
+
+
+@route('GET', '/api/sessions/{sid}/segments')
+def sess_segments(req, p):
+    return ok({'rows': repo.list_('Segment', {'session_id': p['sid']}, limit=500)})
+
+
+@route('POST', '/api/sessions/{sid}/review')
+def sess_review(req, p):
+    sid = p['sid']
+    body = req.json
+    for k in ('indicator_code', 'role', 'reviewer'):
+        if not body.get(k):
+            raise bad_request('需要 %s' % k)
+    payload = {'session_id': sid, 'indicator_code': body['indicator_code'], 'role': body['role'],
+               'reviewer': body['reviewer'], 'verdict': body.get('verdict') or '同意',
+               'note': body.get('note')}
+    first = db.one("SELECT * FROM e_review_task WHERE session_id=%s AND indicator_code=%s AND role='初评' "
+                   'AND deleted_at IS NULL', (sid, payload['indicator_code']))
+    if payload['role'] == '复核' and first and first.get('reviewer') == payload['reviewer']:
+        raise AppError('AXIOM_VIOLATION', '初评与复核不得为同一人（AX10）', 422)
+    return ok(repo.create('ReviewTask', payload, config.AUDIT_ACTOR))
+
+
+@route('POST', '/api/sessions/{sid}/publish')
+def sess_publish(req, p):
+    sid = p['sid']
+    domain = req.json.get('domain')
+    ev = db.one('SELECT * FROM e_evaluation WHERE session_id=%s AND domain=%s AND deleted_at IS NULL', (sid, domain))
+    if not ev:
+        raise not_found('该域尚未计算评价')
+    bad = [v for v in validator.check_all(sid)['violations']
+           if v['level'] == 'error' and v['axiom'] in ('AX03', 'AX05', 'AX06')]
+    if bad:
+        raise AppError('AXIOM_VIOLATION', '存在阻塞发布的公理违反，先修正再发布', 422, bad)
+    repo.update('Evaluation', ev['id'], {'status': '已发布'}, config.AUDIT_ACTOR)
+    state_svc.refresh_all()
+    return ok({'published': True, 'evaluation': ev['evaluation_code']})
+
+
+@route('POST', '/api/sessions/{sid}/withdraw')
+def sess_withdraw(req, p):
+    sid = p['sid']
+    domain = req.json.get('domain')
+    ev = db.one('SELECT * FROM e_evaluation WHERE session_id=%s AND domain=%s AND deleted_at IS NULL', (sid, domain))
+    if not ev:
+        raise not_found('该域尚未计算评价')
+    repo.update('Evaluation', ev['id'], {'status': '已撤回'}, config.AUDIT_ACTOR)
+    return ok({'withdrawn': True, 'evaluation': ev['evaluation_code']})
+
+
+@route('GET', '/api/evaluations')
+def evals(req, p):
+    filters = {k: v for k, v in req.query.items() if k not in ('limit', 'offset')}
+    return ok({'rows': repo.list_('Evaluation', filters, limit=req.q_int('limit', 100))})
+
+
+# ============ 课程：建档、场次关联、整体评价 ============
+def _course_or_404(cid):
+    c = repo.get('Course', cid)
+    if not c:
+        raise not_found('课程不存在：%s' % cid)
+    return c
+
+
+@route('GET', '/api/courses')
+def courses(req, p):
+    state_svc.refresh_all()
+    return ok(evaluate.course_list(req.q('q') or None))
+
+
+@route('GET', '/api/courses/{cid}')
+def course_detail(req, p):
+    state_svc.refresh_all()
+    return ok(evaluate.course_overview(p['cid']))
+
+
+@route('POST', '/api/courses')
+def course_create(req, p):
+    body = req.json or {}
+    row = repo.create('Course', body, config.AUDIT_ACTOR)
+    repo.audit(config.AUDIT_ACTOR, 'register_course', 'Course', row['id'],
+               {'course_code': row.get('course_code')})
+    return ok(row)
+
+
+@route('POST', '/api/courses/{cid}/evaluate')
+def course_evaluate(req, p):
+    """课程整体评价：默认两域各出一条；也可只算一域。
+
+    按课时（planned_span_s）加权，不做跨域合成——视频 W 与音频 P 各自成条（AX17）。
+    """
+    cid = p['cid']
+    _course_or_404(cid)
+    body = req.json or {}
+    dom = body.get('domain')
+    domains = [dom] if dom else ['video', 'audio']
+    for d in domains:
+        if d not in ('video', 'audio'):
+            raise bad_request('domain 只能是 video 或 audio')
+    out = {}
+    for d in domains:
+        out[d] = evaluate.evaluate_course(cid, d, config.AUDIT_ACTOR, persist=True)
+    return ok({'course_id': cid, 'domains': out,
+               'note': '课程级只做按课时加权汇总，不合成跨域总分（AX17）；缺测场次不补零。'})
+
+
+@route('GET', '/api/courses/{cid}/results')
+def course_results(req, p):
+    cid = p['cid']
+    _course_or_404(cid)
+    rows = [e for e in repo.list_('Evaluation', {'course_id': cid}, limit=10)
+            if e.get('session_id') is None]
+    if req.q('domain'):
+        rows = [e for e in rows if e['domain'] == req.q('domain')]
+    return ok({'course_id': cid, 'evaluations': rows})
+
+
+@route('POST', '/api/courses/{cid}/sessions')
+def course_attach(req, p):
+    """把场次纳入 / 移出课程。只改 Session.course_id 与边表，不动其他数据。"""
+    cid = p['cid']
+    course = _course_or_404(cid)
+    body = req.json or {}
+    ids = body.get('session_ids') or ([body['session_id']] if body.get('session_id') else [])
+    if not ids:
+        raise bad_request('需要 session_ids')
+    action = (body.get('action') or 'attach').lower()
+    if action not in ('attach', 'detach'):
+        raise bad_request('action 只能是 attach 或 detach')
+    done, failed = [], []
+    for sid in ids:
+        s = repo.get('Session', sid)
+        if not s:
+            failed.append({'session_id': sid, 'error': '场次不存在'})
+            continue
+        if action == 'attach' and s.get('course_id') and s['course_id'] != cid:
+            other = (repo.get('Course', s['course_id']) or {}).get('course_code') or s['course_id']
+            failed.append({'session': s.get('session_code'),
+                           'error': '该场次已归属课程 %s；如需改挂请先移出' % other})
+            continue
+        target = cid if action == 'attach' else None
+        repo.update('Session', sid, {'hasSession': target}, config.AUDIT_ACTOR)
+        done.append({'session': s.get('session_code'), 'session_id': sid})
+    repo.audit(config.AUDIT_ACTOR, 'course_' + action, 'Course', cid,
+               {'done': [d['session'] for d in done], 'failed': failed})
+    return ok({'course': course.get('course_code'), 'action': action,
+               'done': done, 'failed': failed, 'count': len(done)})
+
+
+# ============ 媒资上传 / 批量删除 ============
+def _truthy(v, default=False):
+    if v is None or v == '':
+        return default
+    return str(v).lower() in ('1', 'true', 'yes', 'on')
+
+
+@route('POST', '/api/sessions/{sid}/assets/upload')
+def sess_assets_upload(req, p):
+    """批量上传：multipart/form-data，文件字段名 files（可多个），可选 kind/role/auto/steps/force。"""
+    sid = p['sid']
+    _session_or_404(sid)
+    if not req.is_multipart:
+        raise bad_request('上传需用 multipart/form-data，文件字段名 files；批量登记本机文件请用 POST /api/sessions/{sid}/assets')
+    cap = config.MAX_UPLOAD_MB * 1024 * 1024
+    if req.content_length > cap:
+        raise AppError('UPLOAD_TOO_LARGE',
+                       '本次请求 %.1f MB 超过上限 %d MB（可设 ONTO_MAX_UPLOAD_MB 调整）'
+                       % (req.content_length / 1024.0 / 1024.0, config.MAX_UPLOAD_MB), 413)
+    dest = os.path.join(config.UPLOAD_DIR, sid, '_tmp')
+    parsed = req.parse_multipart(dest, max_file_bytes=cap)
+    files = parsed.get('files') or []
+    fields = parsed.get('fields') or {}
+    if not files:
+        raise bad_request('没有收到文件（字段名用 files）')
+    steps = [s.strip() for s in (fields.get('steps') or '').split(',') if s.strip()] or None
+    res = media_svc.upload(sid, files, fields, auto=_truthy(fields.get('auto'), True),
+                           steps=steps, force=_truthy(fields.get('force')))
+    try:
+        if os.path.isdir(dest) and not os.listdir(dest):
+            os.rmdir(dest)
+    except Exception:
+        pass
+    return ok(res)
+
+
+@route('POST', '/api/sessions/{sid}/assets')
+def sess_assets_register(req, p):
+    """批量登记本机已有文件（不复制、不动源文件，AX15）。body: {paths:[], kind?, role?, auto?}"""
+    body = req.json
+    paths = body.get('paths') or []
+    if isinstance(paths, str):
+        paths = [p for p in paths.splitlines() if p.strip()]
+    return ok(media_svc.register_paths(p['sid'], paths, body.get('kind'), body.get('role'),
+                                       auto=_truthy(body.get('auto'))))
+
+
+@route('DELETE', '/api/sessions/{sid}/assets')
+def sess_assets_delete(req, p):
+    """批量删除。body: {ids:[...], hard?:bool, remove_files?:bool(默认 true，仅对上传副本生效)}"""
+    try:
+        body = req.json
+    except AppError:
+        body = {}
+    ids = body.get('ids') or [x for x in (req.q('ids') or '').split(',') if x]
+    return ok(media_svc.delete_many(p['sid'], list(ids),
+                                    hard=_truthy(body.get('hard')),
+                                    remove_files=_truthy(body.get('remove_files'), True)))
+
+
+@route('DELETE', '/api/assets/{aid}')
+def asset_delete(req, p):
+    a = repo.get('MediaAsset', p['aid'])
+    if not a:
+        raise not_found('媒体资产不存在')
+    return ok(media_svc.delete_many(a['session_id'], [a['id']],
+                                    hard=req.q_bool('hard'),
+                                    remove_files=req.q_bool('remove_files', True)))
+
+
+@route('GET', '/api/sessions/{sid}/transcripts')
+def sess_transcripts(req, p):
+    """场次下所有转写及状态。候选（含云端 ASR 回填）不参与计分，必须核对后才可用。"""
+    out = []
+    for a in repo.related('Session', p['sid'], 'hasAsset'):
+        for t in repo.related('MediaAsset', a['id'], 'hasTranscript'):
+            out.append(dict(t, asset_code=a.get('asset_code'),
+                            utterances=repo.count('Utterance', {'transcript_id': t['id']})))
+    return ok({'rows': out, 'pending': [x for x in out if x.get('state') == '候选']})
+
+
+@route('POST', '/api/sessions/{sid}/transcripts/{tid}/check')
+def sess_transcript_check(req, p):
+    t = repo.get('Transcript', p['tid'])
+    if not t:
+        raise not_found('转写不存在')
+    if t.get('state') == '已冻结':
+        raise bad_request('已冻结的转写不能再改状态')
+    body = req.json
+    want = body.get('state') or '已核对'
+    if want not in ('候选', '已核对', '已冻结'):
+        raise bad_request('state 只能是 候选 / 已核对 / 已冻结')
+    res = repo.update('Transcript', p['tid'], {'state': want}, config.AUDIT_ACTOR)
+    repo.audit(config.AUDIT_ACTOR, 'check_transcript', 'Transcript', p['tid'],
+               {'from': t.get('state'), 'to': want, 'note': body.get('note')})
+    return ok(res)
+
+
+@route('POST', '/api/sessions/{sid}/assets/preprocess')
+def sess_assets_preprocess(req, p):
+    """批量预处理。body: {ids?:[], steps?:[], force?:bool}；ids 省略则处理全部资产。"""
+    body = req.json
+    ids = body.get('ids') or None
+    steps = body.get('steps') or None
+    return ok(media_svc.preprocess_many(p['sid'], ids, steps, force=_truthy(body.get('force'))))
+
+
+# ============ 上云接口（预留） ============
+@route('GET', '/api/cloud/status')
+def cloud_status(req, p):
+    return ok(dict(cloud_svc.status(), module_count=len(cloud_svc.MODULES)))
+
+
+@route('GET', '/api/sessions/{sid}/cloud/payload')
+def cloud_payload(req, p):
+    """预览上云载荷（不发送、不登记）。缺项时 422 并把缺什么返回。"""
+    module = req.q('module', 'asr')
+    return ok(cloud_svc.build_payload(p['sid'], req.q('domain', 'video'), module))
+
+
+@route('POST', '/api/cloud/tasks')
+def cloud_task_create(req, p):
+    body = req.json
+    sid = body.get('session_id')
+    if not sid:
+        raise bad_request('需要 session_id')
+    return ok(cloud_svc.create_task(sid, body.get('domain') or 'video',
+                                    body.get('module') or 'asr', body.get('note'),
+                                    body.get('asset_id')))
+
+
+@route('GET', '/api/cloud/tasks')
+def cloud_tasks(req, p):
+    rows = cloud_svc.list_tasks(req.q('session_id'), req.q('module'))
+    return ok({'rows': rows, 'total': len(rows)})
+
+
+@route('GET', '/api/cloud/tasks/{tid}')
+def cloud_task(req, p):
+    return ok(cloud_svc.get_task(p['tid']))
+
+
+@route('POST', '/api/cloud/tasks/{tid}/result')
+def cloud_task_result(req, p):
+    return ok(cloud_svc.ingest_result(p['tid'], req.json))
+
+
+@route('POST', '/api/cloud/tasks/{tid}/cancel')
+def cloud_task_cancel(req, p):
+    return ok(cloud_svc.cancel(p['tid']))
+
+
+@route('POST', '/api/cloud/tasks/{tid}/send')
+def cloud_task_send(req, p):
+    """把 asr 任务送到 Paraformer。唯一会发网络请求的接口；未配置时 409 且不发请求。"""
+    return ok(cloud_svc.send_task(p['tid']))
+
+
+# ============ 派生文件 ============
+@route('GET', '/api/assets/{aid}/derived/{name}')
+def asset_derived(req, p):
+    a = repo.get('MediaAsset', p['aid'])
+    if not a:
+        raise not_found('媒体资产不存在')
+    base = os.path.join(config.DERIVED_DIR, a.get('asset_code') or a['id'])
+    path = os.path.join(base, p['name'])
+    if not os.path.abspath(path).startswith(os.path.abspath(base)) or not os.path.isfile(path):
+        raise not_found('派生文件不存在')
+    r = file_response(path)
+    r.headers.append(('Cache-Control', 'no-cache'))
+    return r
+
+
+@route('GET', '/api/assets/{aid}/frames')
+def asset_frames(req, p):
+    a = repo.get('MediaAsset', p['aid'])
+    if not a:
+        raise not_found('媒体资产不存在')
+    base = os.path.join(config.DERIVED_DIR, a.get('asset_code') or a['id'],
+                        'frames_masked' if req.q_bool('masked', True) else 'frames')
+    if not os.path.isdir(base):
+        raise not_found('尚未抽帧')
+    files = sorted(f for f in os.listdir(base) if f.lower().endswith('.jpg'))
+    if not files:
+        raise not_found('没有可用帧')
+    i = max(0, min(req.q_int('index', 0), len(files) - 1))
+    r = file_response(os.path.join(base, files[i]))
+    r.headers.append(('X-Frame-Index', str(i)))
+    r.headers.append(('X-Frame-Total', str(len(files))))
+    return r
+
+
+# ============ 统计 ============
+@route('GET', '/api/stats')
+def stats(req, p):
+    onto = loader.get()
+    counts = {c: repo.count(c) for c in onto.classes}
+    evs = repo.list_('Evaluation', {}, limit=500)
+    by_grade = {}
+    for e in evs:
+        by_grade[e.get('grade') or '—'] = by_grade.get(e.get('grade') or '—', 0) + 1
+    viol = validator.check_all()['summary']
+    caps = capabilities_matrix()['summary']
+    return ok({'counts': counts, 'evaluations': len(evs), 'by_grade': by_grade,
+               'axioms': viol, 'capabilities': caps,
+               'ontology': onto.summary()})
+
+
+# ============ 数据库（只读查看 + 表说明） ============
+@route('GET', '/api/db/info')
+def db_info(req, p):
+    info = db.info()
+    try:
+        info['ok'] = db.ping()
+        info['version'] = db.scalar('SELECT VERSION()')
+    except Exception as exc:
+        info['ok'] = False
+        info['error'] = str(exc)
+    return ok(info)
+
+
+@route('GET', '/api/db/tables')
+def db_tables(req, p):
+    rows = db.rows("SELECT TABLE_NAME AS name, TABLE_ROWS AS rows_est, TABLE_COMMENT AS comment "
+                   "FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s ORDER BY TABLE_NAME", (config.MYSQL_DB,))
+    onto = loader.get()
+    label = {onto.table(c): c for c in onto.classes}
+    # 只列本体生成的表与边表：库里若有历史遗留表，点到它会 400「只允许查看…」，
+    # 那种报错对用户毫无意义——不如一开始就不放进清单。
+    rows = [r for r in rows if r['name'] in label or r['name'] == 'abox_edge']
+    for r in rows:
+        r['class'] = label.get(r['name'])
+        r['actual_rows'] = int(db.scalar('SELECT COUNT(*) FROM %s' % db.quote_ident(r['name'])) or 0)
+    return ok({'tables': rows})
+
+
+@route('GET', '/api/db/tables/{t}/rows')
+def db_rows(req, p):
+    t = p['t']
+    known = [loader.get().table(c) for c in loader.get().classes] + ['abox_edge']
+    if t not in known:
+        raise bad_request('只允许查看本体生成的表与边表')
+    doc = catalog.table_doc(t)
+    if not doc:
+        raise not_found('没有这张表的说明：%s' % t)
+    limit = max(1, min(req.q_int('limit', 50), 500))
+    offset = max(0, req.q_int('offset', 0))
+    rows = db.rows('SELECT * FROM %s ORDER BY created_at DESC LIMIT %%s OFFSET %%s' % db.quote_ident(t), (limit, offset))
+    return ok({'table': t, 'rows': rows, 'total': int(db.scalar('SELECT COUNT(*) FROM %s' % db.quote_ident(t)) or 0),
+               'limit': limit, 'offset': offset,
+               'doc': doc, 'statements': catalog.statements(t, limit, offset)})
+
+
+# ============ 静态资源 ============
+def static(req, p):
+    rel = req.path.lstrip('/') or 'index.html'
+    if rel.startswith('api/'):
+        raise not_found('接口不存在：/%s' % rel)
+    base = os.path.abspath(config.FRONTEND_DIR)
+    path = os.path.abspath(os.path.join(base, rel))
+    if not path.startswith(base):
+        raise AppError('FORBIDDEN', '非法路径', 403)
+    if os.path.isdir(path):
+        path = os.path.join(path, 'index.html')
+    if not os.path.isfile(path):
+        path = os.path.join(base, 'index.html')
+    r = file_response(path)
+    r.headers.append(('Cache-Control', 'no-cache'))
+    return r
+
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'EvalBackend/' + system.VERSION
+    server_version = 'OntoEval/1.0'
     protocol_version = 'HTTP/1.1'
 
-    # 让父类的日志只打一行，且不带颜色
-    def log_message(self, fmt, *args):
-        if os.environ.get('EVAL_QUIET') == '1':
-            return
-        sys.stderr.write('  %s %s\n' % (self.address_string(), fmt % args))
-
-    # ---- 分发 ----
-    def do_OPTIONS(self):
-        self.send_response(204)
-        http_kit._cors(self)
-        self.end_headers()
+    def _dispatch(self, method):
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+            ctype = (self.headers.get('Content-Type') or '').lower()
+            if ctype.startswith('multipart/form-data'):
+                # 上传可能是几百 MB 的视频：不整块读，交原始流给路由自己边读边落盘
+                req = Request(method, self.path, dict(self.headers), b'', self.client_address[0],
+                              stream=self.rfile, content_length=length)
+            else:
+                body = self.rfile.read(length) if length else b''
+                req = Request(method, self.path, dict(self.headers), body, self.client_address[0])
+            handler, params = ROUTER.match(method, req.path)
+            if handler is None:
+                if method == 'GET':
+                    resp = static(req, {})
+                else:
+                    raise not_found('接口不存在：%s' % req.path)
+            else:
+                req.params = params
+                if req.path.startswith('/api/') and req.path not in ('/api/health', '/api/capabilities'):
+                    # MySQL 可能是启动后才起来的：每次请求有机会补一次建表
+                    ensure_schema()
+                    if not DB_STATE['schema_ready']:
+                        raise AppError('DB_NOT_READY',
+                                       '数据库未就绪，无法读写：%s' % DB_STATE['error'], 503)
+                resp = handler(req, params)
+                if resp is None:
+                    resp = ok()
+        except AppError as exc:
+            resp = fail(exc)
+        except FileNotFoundError as exc:
+            resp = fail(AppError('FILE_NOT_FOUND', '文件不存在：%s' % exc, 404))
+        except Exception as exc:  # 兜底：不把栈回给浏览器，写到日志
+            log.error('unhandled: %s\n%s', exc, traceback.format_exc())
+            resp = fail(AppError('INTERNAL_ERROR', '%s: %s' % (type(exc).__name__, exc), 500))
+        finally:
+            try:
+                db.close()
+            except Exception:
+                pass
+        data = resp.to_bytes()
+        try:
+            self.send_response(resp.status)
+            self.send_header('Content-Type', resp.content_type)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Access-Control-Allow-Origin', '*')
+            for k, v in resp.headers:
+                self.send_header(k, v)
+            self.end_headers()
+            if method != 'HEAD':
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
-        self._dispatch('GET')
-
-    def do_HEAD(self):
         self._dispatch('GET')
 
     def do_POST(self):
@@ -154,234 +886,75 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         self._dispatch('PUT')
 
-    def do_DELETE(self):
-        self._dispatch('DELETE')
-
     def do_PATCH(self):
         self._dispatch('PATCH')
 
-    def _dispatch(self, method):
-        trace_id = uuid.uuid4().hex[:8]
-        try:
-            self._guard_origin(method)
-            path, query = http_kit.parse_path(self.path)
-            body = b''
-            if method in ('POST', 'PUT', 'PATCH', 'DELETE'):
-                body = self._read_body()
+    def do_DELETE(self):
+        self._dispatch('DELETE')
 
-            req = http_kit.Request(method, path, query, dict(self.headers), body,
-                                   rfile=self.rfile, client=self.client_address)
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
-            if path.startswith('/api/') or path.startswith('/ai/'):
-                self._api(method, req, path)
-            else:
-                http_kit.serve_static(self, config.FRONTEND_DIR, path)
-        except errors.ApiError as exc:
-            http_kit.send_error(self, exc, trace_id)
-        except BrokenPipeError:
-            pass
-        except Exception as exc:                       # 兜底：任何未预料的异常都要有结构
-            traceback.print_exc()
-            http_kit.send_json(self, 500, {
-                'error': {'code': 'INTERNAL', 'message': '%s: %s' % (type(exc).__name__, exc),
-                          'trace_id': trace_id}})
-
-    # ---- 跨站写操作防护 ----
-    #
-    # 单机部署时后端监听 127.0.0.1，浏览器里任何一个网页都能向它发"简单请求"
-    # （表单 POST 不触发预检），读不到响应也足以改数据。这里在入口处拦掉：
-    # 带 Origin 且不是本机来源，或浏览器标注 Sec-Fetch-Site 为跨站，一律 403。
-    def _guard_origin(self, method):
-        if method in ('GET', 'HEAD', 'OPTIONS') or config.ALLOW_ANY_ORIGIN:
-            return
-        origin = self.headers.get('Origin')
-        if origin and origin not in config.ALLOWED_ORIGINS:
-            raise errors.ApiError('FORBIDDEN', '拒绝跨站写请求（Origin=%s）' % origin)
-        site = self.headers.get('Sec-Fetch-Site')
-        if site and site not in ('same-origin', 'none'):
-            raise errors.ApiError('FORBIDDEN', '拒绝跨站写请求（Sec-Fetch-Site=%s）' % site)
-
-    def _read_body(self):
-        ctype = (self.headers.get('Content-Type') or '').lower()
-        if ctype.startswith('multipart/form-data'):
-            return b''                                  # 由路由自己流式解析
-        length = int(self.headers.get('Content-Length') or 0)
-        if length > config.MAX_JSON_BYTES:
-            raise errors.ApiError('VALIDATION_FAILED',
-                                  'JSON 请求体超过 64 KiB；大文件请走 multipart 直传')
-        return self.rfile.read(length) if length else b''
-
-    def _api(self, method, req, path):
-        # 报告导出：带 format= 的分支，单独处理二进制
-        m = re.match(r'^/api/sessions/([^/]+)/report$', path)
-        if m and method == 'GET':
-            return self._report(m.group(1), req)
-
-        # 媒资上传：multipart 与 JSON 两条路
-        m = re.match(r'^/api/sessions/([^/]+)/media$', path)
-        if m and method == 'POST':
-            return self._media_upload(m.group(1), req)
-
-        allowed_methods = []
-        for rmethod, regex, handler, status in ROUTES:
-            match = regex.match(path)
-            if not match:
-                continue
-            if rmethod != method:
-                allowed_methods.append(rmethod)
-                continue
-            kwargs = match.groupdict()
-            result = handler(req, **kwargs) if kwargs else handler(req)
-            return self._send_result(result, status)
-
-        if allowed_methods:
-            raise errors.ApiError('METHOD_NOT_ALLOWED',
-                                  '%s 不支持 %s，可用：%s' % (path, method, '/'.join(sorted(set(allowed_methods)))))
-        raise errors.ApiError('NOT_FOUND', '接口不存在：%s %s' % (method, path))
-
-    def _send_result(self, result, status):
-        if result is None:
-            return http_kit.empty_response(self, 204)
-        if isinstance(result, dict) and '__file__' in result:
-            return http_kit.serve_file(self, result['__file__'], result['content_type'],
-                                       result.get('filename'))
-        if isinstance(result, dict) and '__html__' in result:
-            return http_kit.html_response(self, result['__html__'], result.get('filename'))
-        http_kit.send_json(self, status, result)
-
-    # ---- 报告导出 ----
-    def _report(self, sid, req):
-        fmt = (req.q('format') or 'json').lower()
-        out = m7_report.get_report(sid, fmt)
-        if isinstance(out, dict) and 'path' in out:
-            return http_kit.serve_file(self, out['path'], out['content_type'], out['filename'])
-        if isinstance(out, dict) and 'html' in out:
-            return http_kit.html_response(self, out['html'], out.get('filename'))
-        http_kit.send_json(self, 200, out)
-
-    # ---- 媒资上传 ----
-    def _media_upload(self, sid, req):
-        ctype = (self.headers.get('Content-Type') or '').lower()
-        if not ctype.startswith('multipart/form-data'):
-            return self._send_result(m2_media.register(sid, req.json()), 201)
-
-        boundary = None
-        for part in ctype.split(';'):
-            part = part.strip()
-            if part.startswith('boundary='):
-                boundary = part[len('boundary='):].strip('"')
-        if not boundary:
-            raise errors.ApiError('VALIDATION_FAILED', '缺少 multipart boundary')
-
-        saved = {}
-
-        def open_part(name, filename, ptype):
-            if filename:
-                import tempfile
-                tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.part',
-                                                  dir=config.MEDIA_DIR)
-                saved['file'] = {'name': filename, 'path': tmp.name, 'ctype': ptype}
-
-                def closer(_total):
-                    tmp.close()
-
-                return tmp, closer
-
-            class _Buf(object):
-                def __init__(self):
-                    self.buf = b''
-
-                def write(self, data):
-                    self.buf += data
-
-            buf = _Buf()
-            saved.setdefault('fields', {})
-            saved['fields'][name] = buf
-            return buf, None
-
-        http_kit.stream_multipart(self.rfile, boundary, open_part,
-                                  content_length=int(self.headers.get('Content-Length') or 0))
-        fields = {k: v.buf.decode('utf-8', 'replace') for k, v in saved.get('fields', {}).items()}
-        f = saved.get('file')
-        if not f:
-            raise errors.ApiError('VALIDATION_FAILED', 'multipart 中未找到 file 字段')
-
-        try:
-            with open(f['path'], 'rb') as fh:
-                out = m2_media.upload_multipart(sid, fields, f['name'], fh)
-        finally:
-            try:
-                os.remove(f['path'])
-            except OSError:
-                pass
-        return self._send_result(out, 201)
+    def log_message(self, fmt, *args):
+        if os.environ.get('ONTO_VERBOSE'):
+            log.info('%s %s', self.address_string(), fmt % args)
 
 
-# ---------------------------------------------------------------- 启动
-
-def start_server(host=None, port=None, quiet=False):
-    """建好服务器但不阻塞，返回 (srv, 实际端口)。
-
-    port=0 表示让系统挑一个空闲端口——桌面版必须这么起：8000 被别的程序占着时，
-    普通用户看到的只是"打不开"，而端口冲突是本地应用最常见的一类启动失败。
-    """
-    host = host or config.HOST
-    port = config.PORT if port is None else port
-    srv = ThreadingHTTPServer((host, port), Handler)
-    srv.daemon_threads = True
-    actual = srv.server_address[1]
-
-    # 白名单按"实际端口"算：以 0 起的服务，端口只有起来之后才知道
-    if host == '0.0.0.0':
-        config.ALLOW_ANY_ORIGIN = True          # 投屏/局域网演示：允许其他机器访问
-    else:
-        for h in ('127.0.0.1', 'localhost', '[::1]', host):
-            config.ALLOWED_ORIGINS.add('http://%s:%d' % (h, actual))
-    return srv, actual
-
-
-def main(argv=None):
-    ap = argparse.ArgumentParser(description='培训教学质量评估系统 · 后端')
-    ap.add_argument('--host', default=config.HOST)
-    ap.add_argument('--port', type=int, default=config.PORT, help='端口，0 = 自动挑空闲端口')
-    ap.add_argument('--reset-db', action='store_true', help='清库重建（会删除 data/eval.db）')
-    ap.add_argument('--seed-demo', action='store_true', help='灌入演示数据（已有数据则跳过）')
-    ap.add_argument('--no-open', action='store_true', help='不自动打开浏览器')
-    args = ap.parse_args(argv)
-
-    config.ensure_dirs()
-    info = db.init(reset=args.reset_db)
-    print('数据库：%s' % info['db'])
-
-    if args.seed_demo:
-        from seed import demo
-        n = demo.seed()
-        print('演示数据：%s' % ('已写入 %d 场次' % n if n else '已存在，跳过'))
-
-    desc = config.describe()
-    print('模型网关：provider=%s  ffmpeg=%s  能力状态=%s'
-          % (desc['provider'], '有' if desc['ffmpeg'] else '无（转码抽帧将跳过）',
-             ', '.join('%s:%s' % (k, v) for k, v in desc['capabilities'].items())))
-    print('前端：%s' % config.FRONTEND_DIR)
-
-    srv, port = start_server(args.host, args.port)
-    shown = args.host if args.host not in ('0.0.0.0', '') else '127.0.0.1'
-    print('接口：http://%s:%d/api/health' % (shown, port))
-    print('界面：http://%s:%d/' % (shown, port))
-    print('数据：%s' % config.DATA_DIR)
-
-    if not args.no_open:
-        try:
-            webbrowser.open('http://127.0.0.1:%d/' % port)
-        except Exception:
-            pass
+def ensure_schema(force=False):
+    """建表/补列。失败不抛，只把状态记下来，返回 bool。"""
+    now = time.time()
+    if not force and DB_STATE['schema_ready']:
+        return True
+    if not force and now - DB_STATE['checked_at'] < _SCHEMA_RETRY_GAP:
+        return DB_STATE['schema_ready']
+    DB_STATE['checked_at'] = now
     try:
-        srv.serve_forever()
+        ddl.sync()
+        DB_STATE['schema_ready'] = True
+        DB_STATE['error'] = None
+        return True
+    except Exception as exc:
+        DB_STATE['schema_ready'] = False
+        DB_STATE['error'] = '%s: %s' % (type(exc).__name__, exc)
+        return False
+
+
+def serve(host=None, port=None):
+    host = host or config.HOST
+    port = int(port or config.PORT)
+    if ensure_schema(force=True):
+        print('建表校验通过（%d 类 / %d 表）' % (
+            len(loader.get().classes), len(ddl.existing_tables()))) 
+    else:
+        print('警告：数据库未就绪，未能校验表结构 —— %s' % DB_STATE['error'])
+        print('      服务仍会启动，但列表/录入类接口会失败。修法：')
+        print('      1) python backend/tools/mysql_ctl.py start')
+        print('      2) 若 MySQL 已起，检查库 %s 与账号 %s（见 backend/config.py）'
+              % (config.MYSQL_DB, config.MYSQL_USER))
+        print('      修好 MySQL 后无需重启服务，下一次请求会自动重试建表。')
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    print('OntoEval 已启动：http://%s:%d' % (host, port))
+    print('本体版本 %s；参数集 %s' % (loader.get().version, loader.get().paramset_version))
+    try:
+        httpd.serve_forever()
     except KeyboardInterrupt:
-        print('\n已停止')
+        print('\n收到中断，正在退出')
     finally:
-        srv.server_close()
+        httpd.server_close()
 
 
 if __name__ == '__main__':
-    main()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--host', default=None)
+    ap.add_argument('--port', type=int, default=None)
+    ap.add_argument('--init-db', action='store_true', help='建表后再启动')
+    args = ap.parse_args()
+    if args.init_db:
+        print(json.dumps(ddl.sync(verbose=True), ensure_ascii=False))
+    serve(args.host, args.port)
