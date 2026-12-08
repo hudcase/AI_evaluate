@@ -102,7 +102,8 @@ def _sync_terms():
     return len(terms)
 
 
-def _paramset():
+def sync_paramset():
+    """把参数集文件登记成数据库里的冻结行（数据库是镜像，文件才是权威）。"""
     onto = loader.get()
     ps = repo.get_by('ParameterSet', 'version', onto.paramset_version)
     payload = {
@@ -110,7 +111,8 @@ def _paramset():
         'domain': 'global',
         'basis_note': '演示用冻结参数集：视频 A2/B3/A5 与音频 A/B2–B6 取规范算例；音频 B1 的梯形按旧 140/185/250/330 '
                       '显式标为演示配置（calibrated=true、demo=true 仅用于复算演示，正式试点须按同语言同课型'
-                      '样本校准并冻结，未校准时只报净语速连续量）。',
+                      '样本校准并冻结，未校准时只报净语速连续量）。VAD 帧长/步长/门限、F0 窗长/频率范围/'
+                      '周期性门限、开场窗比例与上限等声学常量也由本文件给出，代码不再另写一份（demo.1）。',
         'frozen': True,
         'payload': {'scales': {'audio.B1.x': {'calibrated': True, 'demo': True,
                                               'a': 140, 'b': 185, 'c': 250, 'd': 330}}},
@@ -128,7 +130,7 @@ def run(reset=False, make_media=True):
         for cid in onto.classes:
             db.execute('DELETE FROM %s' % db.quote_ident(onto.table(cid)))
         db.execute('DELETE FROM abox_edge')
-    _paramset()
+    sync_paramset()
     _sync_capabilities()
     n_terms = _sync_terms()
 
@@ -224,7 +226,7 @@ def check(sid=None):
         raise AppError('NOT_FOUND', '演示场次不存在', 404)
     out = {}
     res = evaluate.evaluate_session(sid, 'video', actor='seed-check', persist=False,
-                                    overrides=VIDEO_VALUES)
+                                    overrides=VIDEO_VALUES, ignore_inputs=True)
     got = {r['indicator_code']: r['score'] for r in res['results']}
     diff = []
     for code, want in VIDEO_EXPECT.items():
@@ -255,7 +257,7 @@ def _run_audio(sid, values, demo_scale=True, extra=None):
     payload = AUDIO_DEMO_SCALES if demo_scale else {
         'scales': {'audio.B1.x': {'a': 140, 'b': 185, 'c': 250, 'd': 330, 'calibrated': False}}}
     res = evaluate.evaluate_session(sid, 'audio', actor='seed-check', persist=False, overrides=ov,
-                                    paramset_payload=payload)
+                                    paramset_payload=payload, ignore_inputs=True)
     return res
 
 

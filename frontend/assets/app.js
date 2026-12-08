@@ -831,14 +831,25 @@ async function tabInputs(body, sid) {
   const cards = ready.indicators.map((ind) => {
     const vals = byInd[ind.code] || {};
     const parts = ind.parts.length ? ind.parts : [];
-    const inputs = parts.map((p) => {
+    // A 的逐目标/逐检查点等级单独收进折叠块：它一项就有二十来个输入框，
+    // 摊在卡片主体里会把其余指标挤到屏幕外，而 U/V/F 三个汇总值才是主输入。
+    const main = parts.filter((p) => !p.grade);
+    const grades = parts.filter((p) => p.grade);
+    const row = (p, unitNote) => {
       const cur = vals[p.var]?.value;
       return `<div class="part-row">
         <div><b>${esc(p.var)}</b> <span class="muted">${esc(p.label || '')}</span>
-          <span class="tiny muted">${esc(p.unit || '')} · w=${num(p.w, 2)}</span></div>
+          <span class="tiny muted">${esc(unitNote || p.unit || '')} · w=${num(p.w, 2)}</span></div>
         <div style="width:110px"><input type="number" step="any" data-var="${p.var}" data-ind="${ind.code}" value="${cur ?? ''}"></div>
       </div>`;
-    }).join('');
+    };
+    const inputs = main.map((p) => row(p)).join('');
+    const gradeBox = grades.length ? `<details class="mt"><summary class="tiny muted">
+        逐项目标/检查点等级（${grades.length} 项，取值 0 / 0.5 / 1；已填 ${grades.filter((p) => vals[p.var]?.value !== undefined && vals[p.var]?.value !== null).length} 项）</summary>
+        <div class="tiny muted" style="margin:4px 0 6px">按规范 a_j、c_jk 由人判定，系统按权重汇总成 U、V；这里不填则 U、V 留空，A 只报区间或不出分。</div>
+        ${grades.map((p) => row(p, '0/0.5/1')).join('')}</details>` : '';
+    const missingMain = (ind.missing || []).filter((v) => !String(v).startsWith('a:') && !String(v).startsWith('c:'));
+    const missingGrade = (ind.missing || []).filter((v) => String(v).startsWith('a:') || String(v).startsWith('c:'));
     const gateBoxes = (ind.gates || []).map((g) => `<label class="tiny" style="display:flex;gap:6px;align-items:flex-start;margin-top:4px">
       <input type="checkbox" data-gate="${g.code}" data-ind="${ind.code}" style="width:auto;margin-top:3px">
       <span>${esc(g.code)} ${esc(g.when)}</span></label>`).join('');
@@ -851,7 +862,9 @@ async function tabInputs(body, sid) {
       <div class="ind-w">权重 ${num(ind.weight, 2)} · ${esc(ind.type)} · ${esc(ind.state === 'auto' ? '可自动取数' : ind.state === 'ready' ? '已齐备' : ind.state === 'blocked' ? '需外部模型' : '待录入')}</div>
       ${ind.state === 'blocked' ? `<div class="gate">${esc(ind.impl_reason || '')}</div>` : ''}
       ${inputs ? `<div class="mt">${inputs}</div>` : '<div class="tiny muted mt">该项无子变量（核查项/单值指标）</div>'}
-      ${ind.missing && ind.missing.length ? `<div class="tiny muted mt">缺：${ind.missing.join('、')}</div>` : ''}
+      ${gradeBox}
+      ${missingMain.length ? `<div class="tiny muted mt">缺：${missingMain.join('、')}</div>` : ''}
+      ${missingGrade.length ? `<div class="tiny muted mt">待判等级 ${missingGrade.length} 项（见上方折叠块）</div>` : ''}
       ${gateBoxes ? `<details class="mt"><summary class="tiny muted">门禁条件（勾选表示已确认触发）</summary>${gateBoxes}</details>` : ''}
       <div class="row mt"><button class="mini" data-save="${ind.code}">保存</button></div>
     </div>`;

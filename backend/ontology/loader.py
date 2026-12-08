@@ -18,6 +18,14 @@ from errors import AppError
 
 _CACHE = {}
 
+# 代码实际会读的参数键：少一个就算不出声学特征或开场窗，装载期即报错。
+REQUIRED_AUDIO = (
+    'window_s', 'min_speech_s_in_window', 'long_pause_tau_s',
+    'opening_window_ratio', 'opening_window_cap_s', 'coverage_min_ratio',
+    'vad_frame_ms', 'vad_hop_ms', 'vad_db_over_floor', 'vad_min_speech_s', 'vad_min_gap_s',
+    'f0_frame_ms', 'f0_hop_ms', 'f0_min_hz', 'f0_max_hz', 'voiced_periodicity_min',
+)
+
 
 def snake(name):
     s = re.sub(r'(?<!^)(?=[A-Z])', '_', name).lower()
@@ -42,6 +50,7 @@ class Ontology:
         self.actions = {a['id']: a for a in self.tbox.get('actions', [])}
         self._build_index()
         self._check_schemes()
+        self._check_params()
 
     # ---------- 索引 ----------
     def _build_index(self):
@@ -152,6 +161,7 @@ class Ontology:
             'version': self.version,
             'namespace': self.tbox.get('namespace'),
             'paramset_version': self.paramset_version,
+            'paramset_frozen': (self.params or {}).get('frozen') is True,
             'counts': {
                 'classes': len(self.classes),
                 'relations': len(self.relations),
@@ -162,6 +172,69 @@ class Ontology:
             },
             'schemes': {d: {'version': s['scheme_version'], 'indicators': len(s['indicators'])} for d, s in self.schemes.items()},
         }
+
+    # ---------- 参数集 ----------
+    def param(self, path, default=None):
+        """按 'audio.f0_frame_ms' 这样的点路径取参数。取不到才用 default。"""
+        node = self.params or {}
+        for key in str(path).split('.'):
+            if not isinstance(node, dict) or key not in node:
+                return default
+            node = node[key]
+        return node
+
+    def audio_params(self):
+        return dict(self.params.get('audio') or {})
+
+    def _check_params(self):
+        """参数集必须够用、自洽，且每个键都说明依据。
+
+        2026-12-07 前代码是把 VAD/F0 的常量写在 perception/audio.py 里的——参数集虽然
+        写着 frozen=true，改它对计算没有任何影响，G-AU-B1-1 于是成了"只校验数据库那一行"
+        的空检查。现在代码只读这里：缺键、自相矛盾直接装载失败，依据缺失记为告警
+        （AX13 要求工程初值如实标注，但历史参数允许先留着）。
+        """
+        p = self.params or {}
+        problems, warnings = [], []
+        a = p.get('audio') or {}
+        missing = [k for k in REQUIRED_AUDIO if a.get(k) is None]
+        if missing:
+            problems.append('参数集 audio 缺键：%s（代码会读这些键，缺失即无法计算）'
+                            % '、'.join(missing))
+        if p.get('frozen') is not True:
+            warnings.append('参数集 %s 未冻结：正式评价会被 PARAM_NOT_FROZEN / G-AU-B1-1 拦下'
+                            % self.paramset_version)
+        if not problems:
+            def num(k):
+                return float(a[k])
+            if num('f0_min_hz') >= num('f0_max_hz'):
+                problems.append('f0_min_hz 必须小于 f0_max_hz')
+            if num('f0_hop_ms') >= num('f0_frame_ms'):
+                problems.append('f0_hop_ms 必须小于 f0_frame_ms')
+            # 自相关要在窗内看到至少 2.5 个基音周期，否则最低基频的峰不可靠
+            periods = num('f0_frame_ms') / 1000.0 * num('f0_min_hz')
+            if periods < 2.5:
+                problems.append('f0_frame_ms=%.0f 在 %.0f Hz 只有 %.2f 个周期（要求 ≥2.5），'
+                                '最低基频会跟踪失败'
+                                % (num('f0_frame_ms'), num('f0_min_hz'), periods))
+            if num('vad_hop_ms') >= num('vad_frame_ms'):
+                problems.append('vad_hop_ms 必须小于 vad_frame_ms')
+            if not (0 < num('opening_window_ratio') < 1):
+                problems.append('opening_window_ratio 必须在 (0,1)')
+            if num('opening_window_cap_s') <= 0:
+                problems.append('opening_window_cap_s 必须为正')
+            if num('window_s') <= 0 or num('min_speech_s_in_window') >= num('window_s'):
+                problems.append('window_s 必须为正，且 min_speech_s_in_window 要小于 window_s')
+            if not (0 <= num('coverage_min_ratio') <= 1):
+                problems.append('coverage_min_ratio 必须在 [0,1]')
+        basis = p.get('basis') or {}
+        for k in REQUIRED_AUDIO:
+            if 'audio.' + k not in basis:
+                warnings.append('参数 audio.%s 未标注依据（AX13 要求区分工程初值/规范定义/声学定义）' % k)
+        if problems:
+            raise AppError('ONTOLOGY_INVALID', '参数集校验失败：' + '；'.join(problems), 500, problems)
+        self.param_problems = problems
+        self.param_warnings = warnings
 
 
 def _read(name):
