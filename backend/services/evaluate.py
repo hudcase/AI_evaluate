@@ -59,6 +59,16 @@ def _ctx(sid, domain):
     approved = bool(objs) and all(o.get('approved') for o in objs)
     pv = loader.get().paramset_version
     ps = repo.get_by('ParameterSet', 'version', pv)
+    if not ps and (loader.get().params or {}).get('frozen') is True:
+        # 参数集文件是权威，数据库那行只是镜像。参数集改版本号（如 demo.1）后，
+        # 库里仍是旧版本，若不补登记，所有评价会被 PARAM_NOT_FROZEN 挡在 422——
+        # 而文件写着 frozen=true 的事实说明它是可用的，只是库没跟上。
+        try:
+            from services import seed as seed_svc
+            seed_svc.sync_paramset()
+            ps = repo.get_by('ParameterSet', 'version', pv)
+        except Exception:
+            ps = None
     return {'objective_approved': approved, 'objective_count': len(objs),
             'paramset_frozen': bool(ps and ps.get('frozen')), 'paramset_version': pv,
             'paramset_id': (ps or {}).get('id'),
@@ -88,11 +98,15 @@ def _apply_overrides(domain, code, ind, payload):
 
 
 # ---------------- 单指标 ----------------
-def compute_one(sid, ind, ctx, persist_auto=True, overrides=None):
+def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=False):
     domain = ind['_domain']
     code = ind['code']
     ind = _apply_overrides(domain, code, ind, ctx.get('paramset_payload'))
     values, sources = _values(sid, domain, code)
+    # 对账（--check）只看规范算例那组输入：库里残留的录入值（冒烟跑过、人试填过）会把
+    # "同一组输入下引擎算得对"变成"这库现在恰好算成这样"，谁先跑谁就影响结论。
+    if ignore_inputs:
+        values, sources = {}, {}
     # overrides 只给自检用（seed.check 把规范算例当输入传进来），不落库、
     # 不进界面。它优先于库里的人工/自动值，因为对账要的是"同一组输入下引擎算得对"。
     if overrides:
@@ -196,7 +210,19 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None):
         sc, d, missing = fn(values, parts, drops)
         detail.update(d)
         if missing:
-            empty = '缺少子变量：' + '、'.join(missing)
+            # 有界情形（A：a_j/c_jk 部分未判）按 G-AU-A1 只出区间，不给点分。
+            # 区间由取数器直接给到 0–100 的 S 尺度，这里不再乘 100。
+            if auto_interval and auto_interval[0] is not None:
+                avail = 'interval'
+                interval = (round(float(auto_interval[0]), 1), round(float(auto_interval[1]), 1))
+                empty = ('按 G-AU-A1 只输出区间：%s 未定值（未判项取下界 0、取上界 1）'
+                         % '、'.join(missing))
+                gate_state = 'partial'
+            else:
+                empty = '缺少子变量：' + '、'.join(missing)
+                pend = _pending_grades(detail.get('auto'))
+                if pend:
+                    empty += '；已判定的目标/检查点等级已按权重汇总，仍有 %d 项待判' % pend
         else:
             score = sc
             avail = 'scored'
@@ -293,6 +319,18 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None):
         'computed_by': 'engine', 'weight': ind.get('weight') or 0,
         'impl_state': state,
     }
+
+
+def _pending_grades(auto):
+    """取数器报的「还没判等级」项数（A 的 a_j/c_jk）。没有就返回 0。"""
+    if not isinstance(auto, dict):
+        return 0
+    miss = auto.get('missing')
+    n = len((miss or {}).get('a') or []) if isinstance(miss, dict) else 0
+    for row in auto.get('objectives') or []:
+        if isinstance(row, dict):
+            n += len(row.get('missing') or [])
+    return n
 
 
 def _save_input(sid, domain, code, var, value, source, note=None):
@@ -560,7 +598,7 @@ def _eval_shortboard(expr, by):
 
 # ---------------- 入口 ----------------
 def evaluate_session(sid, domain, actor=None, persist=True, evaluation_code=None, overrides=None,
-                     paramset_payload=None):
+                     paramset_payload=None, ignore_inputs=False):
     onto = loader.get()
     sess = repo.get('Session', sid)
     if not sess:
@@ -577,7 +615,8 @@ def evaluate_session(sid, domain, actor=None, persist=True, evaluation_code=None
     results = []
     for ind in scheme['indicators']:
         results.append(compute_one(sid, dict(ind, _domain=domain), ctx, persist_auto=persist,
-                                   overrides=(overrides or {}).get(ind['code'])))
+                                   overrides=(overrides or {}).get(ind['code']),
+                                   ignore_inputs=ignore_inputs))
 
     comp = compose(domain, scheme, results)
 
@@ -838,6 +877,19 @@ def readiness(sid, domain):
         code = ind['code']
         values, _ = _values(sid, domain, code)
         parts = [p['var'] for p in (ind.get('parts') or [])]
+        # A 的判定粒度比 U/V/F 细：规范要逐目标判 a_j、逐检查点判 c_jk，界面得给出
+        # 这些输入框，否则人只能自己在纸面上算完再填 U/V。这些 var 不参与 compose，
+        # 只由 calc_audio_a 汇总成 U、V。
+        extra_parts = []
+        if (domain, code) == ('audio', 'A'):
+            try:
+                extra_parts = calculators.a_grade_vars(sid)
+            except Exception:
+                extra_parts = []
+        parts = parts + [p['var'] for p in extra_parts]
+        # 哪些变量是「系统算出来的」——前端据此把输入框换成只读值块，
+        # 否则人会以为 271.28 字/分可以随手改，改完还以为是自己算的。
+        auto_vars = tuple(calculators.AUTO_VARS.get((domain, code), ()))
         missing = [p for p in parts if values.get(p) is None]
         auto_ok = False
         if (domain, code) in calculators.AUTO:
@@ -864,10 +916,15 @@ def readiness(sid, domain):
                     'gates': [{'code': g['code'], 'when': g.get('when'), 'effect': g.get('effect'),
                                'reason': g.get('reason'), 'drop_parts': g.get('drop_parts')}
                               for g in (ind.get('gates') or [])],
-                    'parts': ([{'var': p['var'], 'label': p.get('label'), 'unit': p.get('unit'), 'w': p.get('w')}
+                    'parts': ([{'var': p['var'], 'label': p.get('label'), 'unit': p.get('unit'),
+                                'w': p.get('w'), 'auto': p['var'] in auto_vars}
                                for p in (ind.get('parts') or [])] +
                               [{'var': c['var'], 'label': '封顶判据 ' + c.get('reason', ''), 'unit': 'ratio',
-                                'w': 0} for c in (ind.get('caps') or [])]),
+                                'w': 0, 'auto': True} for c in (ind.get('caps') or [])] +
+                              [{'var': p['var'], 'label': p['label'], 'unit': p.get('unit'),
+                                'w': round(p.get('w') or 0, 3), 'grade': True, 'auto': False}
+                               for p in extra_parts]),
+                    'auto_vars': list(auto_vars),
                     'missing': missing, 'state': state, 'auto': auto_ok})
     return {'domain': domain, 'scheme_version': scheme['scheme_version'],
             'paramset_version': ctx['paramset_version'], 'paramset_frozen': ctx['paramset_frozen'],

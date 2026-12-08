@@ -725,6 +725,126 @@ case('course_list', lambda: _course())
 case('course_rollup', lambda: _course_rollup())
 case('course_missing_rule', lambda: _course_missing_rule())
 case('course_attach_guard', lambda: _course_attach_detach())
+case('params_wired', lambda: _params_wired())
+case('audio_a_grade_rollup', lambda: _audio_a_grade_rollup())
+
+
+# ---------- 参数集接线与 A 取数（2026-12-07 补） ----------
+def _params_wired():
+    """参数集必须是唯一的常量来源，而且产物里要记下用的是哪一版。
+
+    以前 VAD/F0 的帧长、门限、开场窗写死在 .py 里，params.json 那份从没被读过：
+    改参数集对计算毫无影响，G-AU-B1-1「参数集未冻结」实际只校验数据库那一行。
+    """
+    d = need(http('GET', '/api/ontology')[1])
+    a = ((d.get('params') or {}).get('audio') or {})
+    if float(a.get('f0_frame_ms') or 0) != 40.0:
+        raise AssertionError('参数集 f0_frame_ms 应为 40（25 ms 在 70 Hz 只有 1.75 个周期）')
+    for k in ('vad_frame_ms', 'vad_hop_ms', 'vad_db_over_floor', 'opening_window_ratio',
+              'opening_window_cap_s', 'coverage_min_ratio'):
+        if a.get(k) is None:
+            raise AssertionError('参数集缺 %s' % k)
+    if (d.get('summary') or {}).get('paramset_frozen') is not True:
+        raise AssertionError('summary 应报告参数集已冻结')
+    ov = need(http('GET', '/api/sessions/%s/overview' % SID())[1])
+    aid = next((x['id'] for x in (ov.get('assets') or []) if x.get('kind') == 'audio'), None)
+    if not aid:
+        raise AssertionError('演示场次缺音频资产')
+    r = need(http('POST', '/api/sessions/%s/assets/%s/preprocess' % (SID(), aid),
+                  {'steps': ['vad']})[1])
+    m = ((r.get('steps') or [{}])[0].get('output') or {}).get('method') or {}
+    pv = (d.get('summary') or {}).get('paramset_version')
+    if m.get('paramset_version') != pv:
+        raise AssertionError('音频产物的 method 没记参数集版本：%s（参数集 %s）' % (m.get('paramset_version'), pv))
+    if float(m.get('f0_frame_ms') or 0) != float(a.get('f0_frame_ms')):
+        raise AssertionError('F0 窗长与参数集不一致：%s vs %s'
+                             % (m.get('f0_frame_ms'), a.get('f0_frame_ms')))
+    return True
+
+
+_OBJ_SID = {}
+
+
+def SID_WITH_OBJ():
+    """带教学目标与音频资产的场次：A 的分母是目标/检查点，冒烟自己建的场次没有。"""
+    if 'v' not in _OBJ_SID:
+        rows = (http('GET', '/api/sessions')[1].get('data') or {}).get('rows') or []
+        pick = None
+        for r in rows:
+            ov = http('GET', '/api/sessions/%s/overview' % r['id'])
+            d = (ov[1].get('data') or {}) if ov[0] else {}
+            if (d.get('objectives') or []) and any(x.get('kind') == 'audio' for x in d.get('assets') or []):
+                pick = r['id']
+                break
+        _OBJ_SID['v'] = pick
+    return _OBJ_SID['v']
+
+
+def _a_inputs(sid=None):
+    return (http('GET', '/api/sessions/%s/inputs?domain=audio&indicator=A'
+                 % (sid or SID_WITH_OBJ()))[1].get('data') or {}).get('rows') or []
+
+
+def _clear_a_inputs(sid):
+    for row in _a_inputs(sid):
+        http('DELETE', '/api/entities/InputValue/%s' % row['id'])
+
+
+def _audio_a_grade_rollup():
+    """A 的 U、V 由逐目标 a_j、逐检查点 c_jk 汇总，而不是让人在系统外手算比值。
+
+    规 1：全部判 1、a:G01 判 0 → U=5/6、V=1 → A=97.5（0.15×0.8333+0.60+0.25）。
+    规 2：抽掉一个 c_jk → 按 G-AU-A1 只出区间，不给点分。
+    """
+    sid = SID_WITH_OBJ()
+    if not sid:
+        raise AssertionError('没有带教学目标与音频资产的场次，无法验证 A')
+    ov = need(http('GET', '/api/sessions/%s/overview' % sid)[1])
+    objs = ov.get('objectives') or []
+    if not objs:
+        raise AssertionError('演示场次缺教学目标（A 的分母）')
+    ready = need(http('GET', '/api/sessions/%s/readiness?domain=audio' % sid)[1])
+    ind = next((i for i in (ready.get('indicators') or []) if i['code'] == 'A'), None)
+    if not ind or not any(str(p['var']).startswith('a:') for p in ind.get('parts') or []):
+        raise AssertionError('A 的就绪度应给出逐目标 a_j / 逐检查点 c_jk 的输入框')
+
+    _clear_a_inputs(sid)
+    vals = {'F': 1.0}
+    for o in objs:
+        vals['a:' + o['code']] = 0.0 if o['code'] == 'G01' else 1.0
+        for k in (o.get('checkpoints') or []):
+            vals['c:%s.%s' % (o['code'], k['code'])] = 1.0
+    need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
+              {'domain': 'audio', 'indicator_code': 'A', 'values': vals})[1])
+    d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
+    a = next(r for r in d['results'] if r['indicator_code'] == 'A')
+    if a['availability'] != 'scored' or a['score'] is None:
+        raise AssertionError('A 应出点分，实际 %s / %s' % (a['availability'], a['empty_reason']))
+    if abs(float(a['score']) - 97.5) > 0.15:
+        raise AssertionError('A 应为 97.5，实际 %s（U=%s V=%s）'
+                             % (a['score'], (a.get('detail') or {}).get('x'), vals))
+    parts = {p['var']: p['value'] for p in (a['detail'] or {}).get('parts') or []}
+    if abs(float(parts['U']) - 5 / 6) > 1e-3:
+        raise AssertionError('U 应为 5/6（6 项目标、1 项判 0），实际 %s' % parts.get('U'))
+
+    # 抽掉一个检查点等级 → 只出区间
+    last = 'c:%s.%s' % (objs[-1]['code'], objs[-1]['checkpoints'][-1]['code'])
+    http('DELETE', '/api/entities/InputValue/%s' % next(
+        r['id'] for r in _a_inputs(sid) if r['var'] == last))
+    d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
+    a = next(r for r in d['results'] if r['indicator_code'] == 'A')
+    if a['availability'] != 'interval' or a['score'] is not None:
+        raise AssertionError('未判项存在时应只出区间，实际 %s / %s'
+                             % (a['availability'], a['score']))
+    if not (a['interval_u'] > a['interval_l']):
+        raise AssertionError('区间上界应大于下界：%s–%s' % (a['interval_l'], a['interval_u']))
+
+    # 复原成演示算例的 A 值，别把库留在测试态
+    _clear_a_inputs(sid)
+    need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
+              {'domain': 'audio', 'indicator_code': 'A',
+               'values': {'U': 2.5 / 3, 'V': 2.5 / 3, 'F': 420 / 600}})[1])
+    return True
 
 
 def main():
@@ -753,10 +873,39 @@ def main():
 
     proc = None
     if a.spawn:
-        env = dict(os.environ, ONTO_PORT=str(PORT))
+        # 端口上已经有人在应答 = 上一次的实例没退干净（冒烟被杀、或父进程被关掉后子进程还在）。
+        # 这时候再 spawn，子进程绑定端口失败会立刻退出，而下面的健康检查照样通过——
+        # 于是整套用例其实跑在旧进程上。旧进程的父进程已死，它的标准句柄是坏的，
+        # 拉 ffmpeg 会返回「rc 非 0 且 stderr 为空」，预处理/上云前置项就莫名其妙地红。
+        # 与其跑在别人的进程上，不如直接拒绝，让人先把残留清掉。
+        alive = False
+        try:
+            alive = http('GET', '/api/health', expect=200)[0]
+        except Exception:
+            alive = False
+        if alive:
+            print('端口 %d 上已有实例在应答（多半是上一次冒烟没退干净）。' % PORT)
+            print('请先关掉它：双击「停止服务.bat」，或者换个端口：--port 8789。')
+            print('不这样做的话，用例会跑在那个旧进程上，结果不可信。')
+            return 2
+        # 冒烟必须在「未配置云端」的净态下跑：本机若配了 conf/cloud.local.json，
+        # 这里显式清空地址/密钥、并把配置文件指到不存在的路径，
+        # 否则 cloud_status 会看到真实 Key 而误报。
+        env = dict(os.environ, ONTO_PORT=str(PORT), ONTO_CLOUD_BASE='', ONTO_CLOUD_KEY='',
+                   ONTO_CLOUD_PROVIDER='',
+                   ONTO_CLOUD_CONF=os.path.join(BACKEND, 'tests', 'no-cloud.json'))
         proc = subprocess.Popen([sys.executable, os.path.join(BACKEND, 'app.py')], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(60):
+            if proc.poll() is not None:
+                err = b''
+                try:
+                    err = proc.stderr.read() or b''
+                except Exception:
+                    pass
+                print('服务启动即退出（rc=%s）：%s' % (proc.returncode,
+                                                 err.decode('utf-8', 'replace')[-800:]))
+                return 2
             try:
                 if http('GET', '/api/health', expect=200)[0]:
                     break

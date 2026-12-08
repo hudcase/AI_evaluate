@@ -30,7 +30,7 @@ OntoEval 的做法是把这些问题前置到**契约层**：先用本体把"指
 | 前端 | 12 个页面，无构建步骤的原生 JS | 桌面形态走 Edge `--app` 窗口 |
 | 指标 | **10 项计分**（视频 3 + 音频 7）+ 1 项 0 权重核查；视频 8 项按 ×/？ 批注整项排除，音频已按 v3.1 恢复 | `docs/03` |
 | 算例对账 | **视频 3/3、音频三条分支全部一致**（算例值走内存入参，不写库：演示库不预置分数） | `python backend/tools/seed_demo.py --check` |
-| 冒烟 | 58 例接口用例全通过（隔离库 `onto_smoke`；课程用例按真实录入路径喂数据） | `python backend/tests/smoke.py --spawn` |
+| 冒烟 | 60 例接口用例全通过（隔离库 `onto_smoke`；课程用例按真实录入路径喂数据） | `python backend/tests/smoke.py --spawn` |
 | 能力三通道 | **本机 5 项里 4 项可用**（ffmpeg / ffprobe 降级 / numpy / cv2+YuNet）；**云端 7 项待配置**；1 项不做（虹膜注视） | `/api/capabilities` 逐条给接入方式 |
 | 未接云 | ASR、OCR、姿态/头姿、学生状态、活动分类、句向量、话语评分 | 未配 `ONTO_CLOUD_*` 时显示「云端待配置」；对应指标返回空值，**不补零** |
 
@@ -67,7 +67,7 @@ OntoEval/
 │  ├─ services/          evaluate（六阶段计算） / ingest（预处理） / seed（演示+对账） / cloud（上云任务） / cloud_asr（Paraformer 发送器）
 │  ├─ perception/        probe / audio / frames / transcript / capabilities
 │  ├─ tools/             mysql_ctl / schema_sync / seed_demo / make_demo_media / mock_asr / verify_asr_chain
-│  └─ tests/smoke.py     58 例接口冒烟
+│  └─ tests/smoke.py     60 例接口冒烟
 ├─ frontend/             原生 HTML/CSS/JS，12 个页面
 ├─ docs/                 9 篇项目文档（见下）
 ├─ vendor/               随包依赖：pymysql / numpy / cv2 / ffmpeg / YuNet 模型
@@ -86,7 +86,7 @@ OntoEval/
 | [04-数据模型与数据库](docs/04-数据模型与数据库.md) | 类怎么变表、关系怎么变外键与边表、MySQL 接入与迁移 |
 | [05-接口与预处理](docs/05-接口与预处理.md) | 60 个接口、本地预处理六个步骤、能力矩阵与上云接口 |
 | [06-运行与部署](docs/06-运行与部署.md) | 三种启动方式、环境自检、换机器、常见故障 |
-| [07-验证与已知限制](docs/07-验证与已知限制.md) | 58 例冒烟、算例对账、缺陷清单、不做什么 |
+| [07-验证与已知限制](docs/07-验证与已知限制.md) | 60 例冒烟、算例对账、缺陷清单、不做什么 |
 | [08-本体建模方法与培训评价落地](docs/08-本体建模方法与培训评价落地.md) | 七步建模法、四层效果诊断、只加不动的改造草案 |
 | [09-音频上云与Paraformer接入](docs/09-音频上云与Paraformer接入.md) | 切片、两种后端契约、字级时间戳聚句、师生角色先验、验证方式 |
 

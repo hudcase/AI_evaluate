@@ -5,6 +5,7 @@
 所有可调项都走环境变量，默认值按本机现状给出。项目根目录由本文件位置推导，
 因此整个目录可以整体搬走（含 runtime/ 与 vendor/）。
 """
+import io
 import os
 import sys
 
@@ -70,33 +71,66 @@ FACE_MODEL = os.environ.get('ONTO_FACE_MODEL') or os.path.join(ROOT, 'vendor', '
 
 AUDIT_ACTOR = os.environ.get('ONTO_ACTOR', 'local')
 
+# ---- 上云配置：环境变量优先，其次读 conf/cloud.local.json ----
+# 环境变量只要「存在」就以它为准，哪怕是空串——空串等于显式关闭，
+# 这样在一台已经配好密钥的机器上仍能跑「未配置」用例（冒烟就是这么做的）。
+# 文件放 conf/ 下、不进版本库；里面是明文密钥，不要外发。
+_LOCAL_CLOUD_FILE = (os.environ.get('ONTO_CLOUD_CONF')
+                     or os.path.join(ROOT, 'conf', 'cloud.local.json'))
+
+
+def _local_cloud():
+    try:
+        import json
+        with io.open(_LOCAL_CLOUD_FILE, encoding='utf-8') as f:
+            data = json.load(f) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_LOCAL_CLOUD = _local_cloud()
+
+
+def _cfg(env_key, field, default=''):
+    if env_key in os.environ:
+        return os.environ[env_key]
+    val = _LOCAL_CLOUD.get(field)
+    return default if val is None else str(val)
+
+
 # ---- 上云（没配就如实说"未配置"，不发任何网络请求）----
-CLOUD_BASE = os.environ.get('ONTO_CLOUD_BASE', '')
-CLOUD_KEY = os.environ.get('ONTO_CLOUD_KEY', '')
-CLOUD_PROVIDER = os.environ.get('ONTO_CLOUD_PROVIDER', '')
+CLOUD_BASE = _cfg('ONTO_CLOUD_BASE', 'base')
+CLOUD_KEY = _cfg('ONTO_CLOUD_KEY', 'key')
+CLOUD_PROVIDER = _cfg('ONTO_CLOUD_PROVIDER', 'provider')
 
 # ---- 上云：Paraformer 音频转写（services/cloud_asr.py 读这些）----
 # provider：funasr（自建 funasr-server，multipart 直传，推荐）
 #           dashscope（阿里云百炼 paraformer-v2，异步 file_urls）
 # 留空则按 CLOUD_BASE 猜：地址里有 dashscope 判 dashscope，否则 funasr。
-ASR_PROVIDER = (os.environ.get('ONTO_ASR_PROVIDER') or '').strip().lower()
-ASR_MODEL = (os.environ.get('ONTO_ASR_MODEL') or '').strip()   # 空则用各后端默认
-ASR_CHUNK_S = float(os.environ.get('ONTO_ASR_CHUNK_S') or '300')    # 切片长度（秒）
-ASR_TIMEOUT = float(os.environ.get('ONTO_ASR_TIMEOUT') or '180')    # 单片超时 / 轮询上限
-ASR_RETRY = int(os.environ.get('ONTO_ASR_RETRY') or '2')            # 单片失败重试次数
+ASR_PROVIDER = (_cfg('ONTO_ASR_PROVIDER', 'asr_provider') or '').strip().lower()
+ASR_MODEL = (_cfg('ONTO_ASR_MODEL', 'asr_model') or '').strip()   # 空则用各后端默认
+ASR_CHUNK_S = float(_cfg('ONTO_ASR_CHUNK_S', 'asr_chunk_s') or '300')    # 切片长度（秒）
+ASR_TIMEOUT = float(_cfg('ONTO_ASR_TIMEOUT', 'asr_timeout') or '180')    # 单片超时 / 轮询上限
+ASR_RETRY = int(_cfg('ONTO_ASR_RETRY', 'asr_retry') or '2')            # 单片失败重试次数
 # 是否请求说话人分离。默认关：双轨录音的「领夹=教师 / 全向=学员」是物理先验，
 # 比 diarization 的匿名标签可靠（v3.0 §5.1(3)：只承诺师生二分类）。
-ASR_SPK = (os.environ.get('ONTO_ASR_SPK') or '0') not in ('0', 'false', 'False', 'no')
+ASR_SPK = (_cfg('ONTO_ASR_SPK', 'asr_spk') or '0') not in ('0', 'false', 'False', 'no')
 # dashscope 专用：音频切片必须先落到服务端可下载的 URL（OSS 或内网静态服务）。
 # 不配就明确报「缺文件宿主」，不假装上传成功。
-ASR_FILE_BASE = (os.environ.get('ONTO_ASR_FILE_BASE') or '').strip()
+ASR_FILE_BASE = (_cfg('ONTO_ASR_FILE_BASE', 'asr_file_base') or '').strip()
+# 上传方式：auto=有 FILE_BASE 就用它、没有就走官方临时上传（getPolicy→OSS）；
+# filebase=只认自己的文件宿主；policy=一律走临时上传。
+ASR_UPLOAD = (_cfg('ONTO_ASR_UPLOAD', 'asr_upload') or 'auto').strip().lower()
+# paraformer-v2 单段硬上限 6600 s（官方文档），跟 ASR_WHOLE_MAX_S 取小
+ASR_WHOLE_HARD_S = float(_cfg('ONTO_ASR_WHOLE_HARD_S', 'asr_whole_hard_s') or '6600')
 # 整段优先：dashscope 单文件支持 12 小时 / 2 GB，整段送比切片送更准——
 # 切片会让每片各自做说话人聚类，簇编号跨片不连续，长静音处的句子还会被切断。
 # auto（默认）= 只在 dashscope 且不超限时整段，失败自动退回切片；never = 一律切片；
 # always = 也允许自建 funasr 整段（内存与超时要自己确认）。
-ASR_WHOLE = (os.environ.get('ONTO_ASR_WHOLE') or 'auto').strip().lower()
-ASR_WHOLE_MAX_S = float(os.environ.get('ONTO_ASR_WHOLE_MAX_S') or '43200')   # 12 h
-ASR_WHOLE_MAX_MB = float(os.environ.get('ONTO_ASR_WHOLE_MAX_MB') or '2048')  # 2 GB
+ASR_WHOLE = (_cfg('ONTO_ASR_WHOLE', 'asr_whole') or 'auto').strip().lower()
+ASR_WHOLE_MAX_S = float(_cfg('ONTO_ASR_WHOLE_MAX_S', 'asr_whole_max_s') or '43200')   # 12 h
+ASR_WHOLE_MAX_MB = float(_cfg('ONTO_ASR_WHOLE_MAX_MB', 'asr_whole_max_mb') or '2048')  # 2 GB
 
 # ---- 上传 ----
 MAX_UPLOAD_MB = int(os.environ.get('ONTO_MAX_UPLOAD_MB', '2048'))

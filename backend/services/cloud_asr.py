@@ -166,6 +166,10 @@ def whole_allowed(prov, dur, size_mb):
         return False, 'ONTO_ASR_WHOLE=%s 不是 auto/always/never' % mode
     if prov != 'dashscope' and mode != 'always':
         return False, '自建 funasr 默认切片（要整段请设 ONTO_ASR_WHOLE=always）'
+    if prov == 'dashscope' and dur and dur > config.ASR_WHOLE_HARD_S:
+        # paraformer-v2 单段只吃 6600 s：2h50m 这种必须切，硬送会整段失败再白退一次
+        return False, ('时长 %.0fs 超过 paraformer-v2 单段上限 %.0fs，只能切片'
+                       % (dur, config.ASR_WHOLE_HARD_S))
     if dur and dur > config.ASR_WHOLE_MAX_S:
         return False, '时长 %.0fs 超过整段上限 %.0fs' % (dur, config.ASR_WHOLE_MAX_S)
     if size_mb and size_mb > config.ASR_WHOLE_MAX_MB:
@@ -217,7 +221,59 @@ def call_funasr(wav_path):
         raise AsrError('返回不是 JSON', {'head': raw[:300].decode('utf-8', 'replace')})
 
 
-def call_dashscope(wav_path, poll_s=None):
+def _dashscope_policy():
+    """要一份临时上传凭证：GET /api/v1/uploads?action=getPolicy&model=...
+
+    没有它，DashScope 就只能吃公网可下载的 URL——评审现场没有 OSS、也不想把课堂录音
+    挂到公网，所以这条是默认路径（ONTO_ASR_UPLOAD=auto 且 ONTO_ASR_FILE_BASE 为空时）。
+    """
+    base = (config.CLOUD_BASE or 'https://dashscope.aliyuncs.com').rstrip('/')
+    model = config.ASR_MODEL or 'paraformer-v2'
+    url = (base + '/api/v1/uploads?action=getPolicy&model='
+           + urllib.parse.quote(model))
+    req = urllib.request.Request(
+        url, headers={'Authorization': 'Bearer ' + config.CLOUD_KEY,
+                      'Content-Type': 'application/json'}, method='GET')
+    _, raw = _request(req)
+    js = json.loads(raw.decode('utf-8'))
+    d = js.get('data') or {}
+    need = ('policy', 'signature', 'upload_dir', 'upload_host', 'oss_access_key_id')
+    missing = [k for k in need if not d.get(k)]
+    if missing:
+        raise AsrError('上传凭证缺少字段：%s' % '、'.join(missing), {'resp': js})
+    return d
+
+
+def _dashscope_upload(wav_path):
+    """传一片到 DashScope 临时 OSS，回 oss:// 地址（48 h 有效，凭证 300 s 有效）。
+
+    表单字段顺序无所谓，但 file 必须是最后一个域，否则 OSS 直接 400。
+    """
+    d = _dashscope_policy()
+    name = os.path.basename(wav_path)
+    key = (d['upload_dir'] or '').rstrip('/') + '/' + name
+    size_mb = os.path.getsize(wav_path) / 1048576.0
+    cap = float(d.get('max_file_size_mb') or 0)
+    if cap and size_mb > cap:
+        raise AsrError('单片 %.1f MB 超过本次凭证上限 %.0f MB' % (size_mb, cap))
+    fields = {'OSSAccessKeyId': d['oss_access_key_id'],
+              'policy': d['policy'],
+              'Signature': d['signature'],
+              'key': key,
+              'x-oss-object-acl': d.get('x_oss_object_acl') or 'private',
+              'x-oss-forbid-overwrite': d.get('x_oss_forbid_overwrite') or 'true',
+              'success_action_status': '200'}
+    with open(wav_path, 'rb') as f:
+        data = f.read()
+    body, ctype = _multipart(fields, 'file', name, data)
+    req = urllib.request.Request(
+        d['upload_host'].rstrip('/'), data=body,
+        headers={'Content-Type': ctype}, method='POST')
+    _request(req)  # 成功时无返回体，只看状态码
+    return 'oss://' + key
+
+
+def call_dashscope(wav_path, poll_s=None, file_url=None):
     """提交 → 轮询 → 下载。三步都不能省：结果在 transcription_url 里，有有效期。
 
     poll_s 是轮询上限：整段送 90 分钟音频不可能在 180 s 内转完，用片级超时去等
@@ -227,12 +283,21 @@ def call_dashscope(wav_path, poll_s=None):
     if not config.CLOUD_KEY:
         raise AsrError('未配置 ONTO_CLOUD_KEY（DashScope API Key）')
     file_base = (config.ASR_FILE_BASE or '').rstrip('/')
-    if not file_base:
-        raise AsrError(
-            'DashScope 只收服务端可下载的 URL：请配置 ONTO_ASR_FILE_BASE，'
-            '把 asr_chunks 目录映射为 OSS 或内网静态服务地址；未配置时不上传')
+    mode = (config.ASR_UPLOAD or 'auto').strip().lower()
     name = os.path.basename(wav_path)
-    file_url = file_base + '/' + urllib.parse.quote(name)
+    oss = bool(file_url and file_url.startswith('oss://'))
+    if file_url:
+        pass
+    elif file_base and mode != 'policy':
+        file_url = file_base + '/' + urllib.parse.quote(name)
+    elif mode in ('auto', 'policy'):
+        # 没有文件宿主就走官方临时上传：不出公网、不依赖 OSS 配置
+        file_url = _dashscope_upload(wav_path)
+        oss = True
+    else:
+        raise AsrError(
+            'DashScope 只收服务端可下载的 URL：配 ONTO_ASR_FILE_BASE（自有 OSS/静态服务），'
+            '或留空走官方临时上传（ONTO_ASR_UPLOAD=auto/policy）')
 
     payload = {'model': config.ASR_MODEL or 'paraformer-v2',
                'input': {'file_urls': [file_url]},
@@ -242,12 +307,16 @@ def call_dashscope(wav_path, poll_s=None):
     if config.ASR_SPK:
         payload['parameters']['diarization_enabled'] = True
         payload['parameters']['speaker_count'] = 2
+    headers = {'Authorization': 'Bearer ' + config.CLOUD_KEY,
+               'Content-Type': 'application/json',
+               'X-DashScope-Async': 'enable'}
+    if oss:
+        # oss:// 必须带这个头，否则服务端解析不了临时地址（会报 URL 不合法）
+        headers['X-DashScope-OssResourceResolve'] = 'enable'
     req = urllib.request.Request(
         base + '/api/v1/services/audio/asr/transcription',
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-        headers={'Authorization': 'Bearer ' + config.CLOUD_KEY,
-                 'Content-Type': 'application/json',
-                 'X-DashScope-Async': 'enable'},
+        headers=headers,
         method='POST')
     _, raw = _request(req)
     sub = json.loads(raw.decode('utf-8'))

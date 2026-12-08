@@ -253,12 +253,14 @@ table.tbl.fixed { table-layout: fixed; }
   background: var(--brand-2); color: var(--brand); font-size: 10.5px; font-style: normal; vertical-align: 1px;
   font-weight: 500; letter-spacing: .3px; }
 /* 系统托管字段：与输入框同高、同圆角，虚线边表示“这里不给人填” */
-.fld .sys-value {
+.fld .sys-value, .part-row .sys-value {
   display: flex; align-items: center; min-height: 34px; padding: 7px 10px;
   border: 1px dashed #cfd7e4; border-radius: 8px; background: #f7f9fc;
   color: var(--ink-2); font-size: 13px; width: 100%;
 }
-.fld .sys-value.is-empty { color: var(--ink-3); font-size: 12.5px; }
+.fld .sys-value.is-empty, .part-row .sys-value.is-empty { color: var(--ink-3); font-size: 12.5px; }
+.part-row .sys-value { min-height: 26px; padding: 3px 8px; justify-content: flex-end;
+  font-variant-numeric: tabular-nums; font-size: 12.5px; }
 
 @media (max-width: 1180px) {
   .g4 { grid-template-columns: repeat(2, minmax(0,1fr)); }

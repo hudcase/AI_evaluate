@@ -59,8 +59,8 @@ OntoEval · 本体驱动的培训教学质量评价系统
   6. 「证据与复核」页签：先核对候选转写（云端 ASR 回填的文本一律是"候选"，
      不核对就不参与计分），再提交各项复核意见。
   7. 「上云清单」页签：八项逐条给出 ok / warn / skip / blocked，缺什么写清楚；
-     下面「上云任务（预留接口）」可以预览载荷、登记任务。没配云端时状态就是"未配置"，
-     系统不会假装已提交（详见 docs\05 第 7 节）。
+     下面「上云任务」可以预览载荷、登记任务、点发送（asr 真发；其余模块仍是登记态）。
+     没配云端时状态就是"未配置"，系统不会假装已提交（详见 docs\05 第 7 节）。
   8. 「本体」页：20 类 / 23 关系 / 17 公理 / 11 动作。
   9. 「能力矩阵」页：13 项能力分三条通道 —— 本机预处理 5 项（4 可用）、
      云端模型 7 项（未配云端时为"云端待配置"）、明确不做 1 项（虹膜注视）。
@@ -123,11 +123,17 @@ OntoEval · 本体驱动的培训教学质量评价系统
      再各自给等级。硬凑一个总分等于把不可比的东西相加。
 
   Q: 云端大模型怎么接？
-  A: 这一版是"预留接口"，默认不连任何云端。设 ONTO_CLOUD_BASE / ONTO_CLOUD_KEY
-     后状态会从"未配置"变为"待上云"，但发送动作仍需对接方补一行调用。
-     现在能用的部分是：载荷预览（送哪些派生文件、多大、按 5 分钟切片）、
-     模块前置校验（缺 16k 副本或转写就不让提交）、结果回填（ASR → 候选转写，
-     大模型评分 → 待复核）。原片永不出本机，这条写死在载荷的 privacy 字段里。
+  A: 转写这一条是真接通的（services/cloud_asr.py）。两条后端：
+     · 自建 funasr-server：ONTO_CLOUD_BASE=http://内网地址:8000  ONTO_ASR_PROVIDER=funasr
+     · 阿里云百炼 paraformer-v2：ONTO_CLOUD_BASE=https://dashscope.aliyuncs.com
+       ONTO_CLOUD_KEY=sk-xxx  ONTO_ASR_PROVIDER=dashscope
+       ONTO_ASR_FILE_BASE 可以留空——留空就走官方临时上传（getPolicy → 临时 OSS →
+       oss:// 地址），不需要自己有公网存储。
+     不想每次设环境变量，也可以把 base/key/model 写进 conf\cloud.local.json
+     （环境变量优先；该文件含明文密钥，不要提交或外发）。
+     其余模块（ocr / vision / embedding / llm_score）仍是登记态，点发送一律 400，
+     不假装能跑。未配 Key 时状态是"未配置"，点发送 409 且任务状态不变。
+     原片永不出本机，送出去的只有 16 kHz 单声道副本与派生帧，写死在 privacy 字段里。
 
   Q: 想在自己的课上用？
   A: 先到「数据建档」建课程/教师/场次，挂上媒资，跑预处理，导入或录入转写，
@@ -154,7 +160,7 @@ OntoEval · 本体驱动的培训教学质量评价系统
   data\media\        原片/入库副本
   data\media\upload\ 上传副本（按场次分目录；删记录连文件一起删）
   data\derived\      派生文件（16k 音频、抽帧、打码帧、ROI、课件解析结果）
-  data\cloud\tasks\  上云任务记录（预留接口的流水，几十 KB）
+  data\cloud\tasks\  上云任务记录（每次发送的流水：切片数、模型、状态，几十 KB）
   data\logs\         运行日志
   vendor\            随包依赖（pymysql / numpy / cv2 / ffmpeg / 人脸模型）
   runtime\python\    嵌入式 Python 3.13（目标机免安装）

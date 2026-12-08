@@ -165,8 +165,8 @@ async function runValidate() {
 
 // ---------------- 总览 ----------------
 async function viewOverview() {
-  const [st, vals, sessions] = await Promise.all([
-    api.stats(), api.validate(), api.sessions('limit=8'),
+  const [st, vals, sessions, crs] = await Promise.all([
+    api.stats(), api.validate(), api.sessions('limit=8'), api.courses(),
   ]);
   const c = st.counts || {};
   const caps = st.capabilities || { available: 0, total: 0 };
@@ -185,22 +185,33 @@ async function viewOverview() {
       <div class="panel">
         <div class="panel-h"><h2>最近场次</h2><a class="small" href="#/sessions">全部 →</a></div>
         <div class="panel-b tight">${table([
-          { title: '场次号', key: 'session_code' },
+          { title: '场次号', render: (r) => `<a href="#/sessions/${r.id}">${esc(r.session_code)}</a>` },
           { title: '日期', render: (r) => esc(String(r.session_date || '').slice(0, 10)) },
           { title: '状态', render: (r) => badge(r.state, r.state === '已评价' ? 'ok' : '') },
           { title: '评价', render: (r) => (r.evaluations || []).map((e) => `${e.domain === 'video' ? '视' : '音'} ${wOrNull(e.total_w, 1)}`).join(' / ') || '—' },
         ], (sessions.rows || []))}</div>
       </div>
       <div class="panel">
-        <div class="panel-h"><h2>公理校验</h2><span class="small muted">错误 ${vals.summary.error} · 提醒 ${vals.summary.warn}</span></div>
-        <div class="panel-b">
-          ${viol.length ? viol.map((v) => `<div class="axiom ${v.level === 'error' ? 'err' : 'warn'}"><b>${esc(v.axiom)}</b> ${esc(v.message)}</div>`).join('')
-      : '<div class="muted small">未发现违反项。AX01/AX02/AX13 在装载期已校验权重与参数依据。</div>'}
-          <div class="hr"></div>
-          <div class="small muted">本体 ${esc(APP.onto?.summary?.label || '')} v${esc(APP.onto?.summary?.version || '')} ·
-            ${APP.onto?.summary?.counts?.classes} 类 / ${APP.onto?.summary?.counts?.relations} 关系 /
-            ${APP.onto?.summary?.counts?.axioms} 公理 / ${APP.onto?.summary?.counts?.indicators} 指标</div>
-        </div>
+        <div class="panel-h"><h2>最近课程</h2><a class="small" href="#/courses">全部 →</a></div>
+        <div class="panel-b tight">${table([
+          { title: '课程号', render: (r) => `<a href="#/courses/${r.id}">${esc(r.course_code)}</a>` },
+          { title: '场次', render: (r) => `<span class="small">${r.session_count} 场<span class="tiny muted"> · 已评 ${r.evaluated_sessions}</span></span>` },
+          { title: '视频 W', render: (r) => rollupCell((r.rollups || {}).video) },
+          { title: '音频 P', render: (r) => rollupCell((r.rollups || {}).audio) },
+        ], (crs.rows || []).slice()
+          .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+          .slice(0, 6), { empty: '还没有课程，先在「课程」页建档' })}</div>
+      </div>
+    </div>
+    <div class="panel mt">
+      <div class="panel-h"><h2>公理校验</h2><span class="small muted">错误 ${vals.summary.error} · 提醒 ${vals.summary.warn}</span></div>
+      <div class="panel-b">
+        ${viol.length ? viol.map((v) => `<div class="axiom ${v.level === 'error' ? 'err' : 'warn'}"><b>${esc(v.axiom)}</b> ${esc(v.message)}</div>`).join('')
+    : '<div class="muted small">未发现违反项。AX01/AX02/AX13 在装载期已校验权重与参数依据。</div>'}
+        <div class="hr"></div>
+        <div class="small muted">本体 ${esc(APP.onto?.summary?.label || '')} v${esc(APP.onto?.summary?.version || '')} ·
+          ${APP.onto?.summary?.counts?.classes} 类 / ${APP.onto?.summary?.counts?.relations} 关系 /
+          ${APP.onto?.summary?.counts?.axioms} 公理 / ${APP.onto?.summary?.counts?.indicators} 指标</div>
       </div>
     </div>`;
 }
@@ -299,7 +310,6 @@ async function viewCourses() {
     { title: '音频 P', render: (r) => rollupCell((r.rollups || {}).audio) },
     { title: '', render: (r) => `<a class="small" href="#/courses/${r.id}">详情 →</a>` },
   ], res.rows, { empty: '还没有课程，先建一门' })}</div>
-      <div class="panel-b"><div class="tiny muted">课程级按课时加权汇总，不合成跨域总分（${esc(res.rollup_version)}）</div></div>
     </div>`;
   document.getElementById('btn-new-course').onclick = () => newCourseModal();
 }
@@ -800,7 +810,10 @@ async function tabObjectives(body, sid, ov) {
   const objs = ov.objectives || [];
   body.innerHTML = `
     <div class="panel"><div class="panel-h"><h2>目标与检查点</h2>
-      <span class="small muted">目标全部批准后，音频 A 才允许出点分（AX14）</span></div>
+      <div class="row">
+        <span class="small muted">目标全部批准后，音频 A 才允许出点分（AX14）</span>
+        <button class="primary mini" id="btn-new-obj">+ 新建目标</button>
+      </div></div>
       <div class="panel-b">
         ${objs.length ? `<div class="tree">${objs.map((o) => `
           <div class="node"><div class="t">
@@ -808,19 +821,79 @@ async function tabObjectives(body, sid, ov) {
             <span class="spacer"></span>
             ${badge(o.approved ? '已批准' : '未批准', o.approved ? 'ok' : 'warn')}
             <span class="tiny muted">权重 ${num(o.weight, 3)} · 页码 ${esc(o.pdf_pages || '—')}</span>
+            <button class="mini" data-add-ck="${o.id}" data-code="${esc(o.code)}">+ 检查点</button>
             <button class="mini" data-approve="${o.id}" data-cur="${o.approved ? 1 : 0}">${o.approved ? '撤销批准' : '批准'}</button>
           </div>
           <div class="children">${(o.checkpoints || []).map((k) => `<div class="node"><div class="t">
             <b>${esc(k.code)}</b><span class="small">${esc(k.criterion)}</span>
-            <span class="tiny muted">权重 ${num(k.weight, 3)}</span></div></div>`).join('') || '<div class="small muted">无检查点</div>'}</div>
-        </div>`).join('')}</div>` : '<div class="empty">还没有目标</div>'}
+            <span class="tiny muted">权重 ${num(k.weight, 3)}</span></div></div>`).join('')
+          || '<div class="small muted">无检查点 —— 检查点是覆盖维度 V 的唯一依据，缺了 V 就是空的</div>'}</div>
+        </div>`).join('')}</div>`
+          : `<div class="empty">还没有目标。目标用可观察的学习结果写成，批准后才允许 A 出点分。</div>`}
       </div></div>`;
+  const newObj = document.getElementById('btn-new-obj');
+  if (newObj) newObj.onclick = () => objectiveModal(sid, objs);
+  document.querySelectorAll('[data-add-ck]').forEach((b) => {
+    b.onclick = () => checkpointModal(sid, b.dataset.addCk, b.dataset.code);
+  });
   document.querySelectorAll('[data-approve]').forEach((b) => {
     b.onclick = async () => {
       await api.update('Objective', b.dataset.approve, { approved: b.dataset.cur !== '1' });
       viewSessionDetail({ sid });
     };
   });
+}
+
+// 目标编号按现有最大序号 +1 预填：G1、G2…（编号是人看得懂的，不该自动生成随机串）
+function nextCode(list, prefix) {
+  const max = list.reduce((m, x) => {
+    const n = parseInt(String(x || '').replace(prefix, ''), 10);
+    return Number.isFinite(n) ? Math.max(m, n) : m;
+  }, 0);
+  return prefix + (max + 1);
+}
+
+function objectiveModal(sid, objs) {
+  const cls = APP.onto.classes.find((c) => c.id === 'Objective');
+  const def = { code: nextCode(objs.map((o) => o.code), 'G'), weight: 1.0, approved: false };
+  modal('新建目标', `${U.formHtml(cls.fields, def, 2)}
+    <div class="tiny muted mt">目标要写成「学员能做什么」的可观察结果；权重只在目标之间分配，
+    批准后才参与 A 的 U 维度（AX14）。</div>`, [
+    { label: '取消' },
+    {
+      label: '创建', primary: true, onClick: async () => {
+        const data = U.collect(document.getElementById('modal-body'), cls.fields);
+        data.hasObjective = sid;
+        try {
+          await api.create('Objective', data);
+          toast('已创建目标 ' + (data.code || ''));
+          viewSessionDetail({ sid });
+        } catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
+}
+
+function checkpointModal(sid, oid, ocode) {
+  const cls = APP.onto.classes.find((c) => c.id === 'Checkpoint');
+  const def = { code: 'K1', weight: 1.0 };
+  modal('新建检查点 · ' + (ocode || ''), `${U.formHtml(cls.fields, def, 2)}
+    <div class="tiny muted mt">检查点是可核验的判据（能在转写/课件里找到证据的那种），
+    它支撑覆盖维度 V；判据写不清，c_jk 就只能靠感觉。</div>`, [
+    { label: '取消' },
+    {
+      label: '创建', primary: true, onClick: async () => {
+        const body = document.getElementById('modal-body');
+        const data = U.collect(body, cls.fields);
+        data.hasCheckpoint = oid;
+        try {
+          await api.create('Checkpoint', data);
+          toast('已添加检查点 ' + (data.code || ''));
+          viewSessionDetail({ sid });
+        } catch (e) { toast(e.message, true); throw e; }
+      },
+    },
+  ]);
 }
 
 async function tabInputs(body, sid) {
@@ -831,14 +904,39 @@ async function tabInputs(body, sid) {
   const cards = ready.indicators.map((ind) => {
     const vals = byInd[ind.code] || {};
     const parts = ind.parts.length ? ind.parts : [];
-    const inputs = parts.map((p) => {
+    // A 的逐目标/逐检查点等级单独收进折叠块：它一项就有二十来个输入框，
+    // 摊在卡片主体里会把其余指标挤到屏幕外，而 U/V/F 三个汇总值才是主输入。
+    const main = parts.filter((p) => !p.grade);
+    const grades = parts.filter((p) => p.grade);
+    // 只有存在人工项才给「保存」：一张全自动的卡片上放保存按钮，
+    // 点下去只会把已经算好的值原样再存一遍，徒增误解。
+    const hasManual = main.some((p) => !p.auto) || grades.length > 0;
+    const row = (p, unitNote) => {
       const cur = vals[p.var]?.value;
+      // 系统算出来的量不给输入框：这数由转写/时码/上游等级唯一决定，
+      // 允许手改会变成「人编一个值再让系统照着折分」。
+      if (p.auto) {
+        const shown = cur === null || cur === undefined ? '—' : num(cur, 3);
+        return `<div class="part-row">
+          <div><b>${esc(p.var)}</b> <span class="muted">${esc(p.label || '')}</span>
+            <span class="tiny muted">${esc(unitNote || p.unit || '')} · w=${num(p.w, 2)} · 系统计算</span></div>
+          <div style="width:110px"><div class="sys-value${cur === null || cur === undefined ? ' is-empty' : ''}"
+            title="由系统取数，不接受手改；要改请改上游输入（转写 / 等级录入）">${shown}</div></div>
+        </div>`;
+      }
       return `<div class="part-row">
         <div><b>${esc(p.var)}</b> <span class="muted">${esc(p.label || '')}</span>
-          <span class="tiny muted">${esc(p.unit || '')} · w=${num(p.w, 2)}</span></div>
+          <span class="tiny muted">${esc(unitNote || p.unit || '')} · w=${num(p.w, 2)}</span></div>
         <div style="width:110px"><input type="number" step="any" data-var="${p.var}" data-ind="${ind.code}" value="${cur ?? ''}"></div>
       </div>`;
-    }).join('');
+    };
+    const inputs = main.map((p) => row(p)).join('');
+    const gradeBox = grades.length ? `<details class="mt"><summary class="tiny muted">
+        逐项目标/检查点等级（${grades.length} 项，取值 0 / 0.5 / 1；已填 ${grades.filter((p) => vals[p.var]?.value !== undefined && vals[p.var]?.value !== null).length} 项）</summary>
+        <div class="tiny muted" style="margin:4px 0 6px">按规范 a_j、c_jk 由人判定，系统按权重汇总成 U、V；这里不填则 U、V 留空，A 只报区间或不出分。</div>
+        ${grades.map((p) => row(p, '0/0.5/1')).join('')}</details>` : '';
+    const missingMain = (ind.missing || []).filter((v) => !String(v).startsWith('a:') && !String(v).startsWith('c:'));
+    const missingGrade = (ind.missing || []).filter((v) => String(v).startsWith('a:') || String(v).startsWith('c:'));
     const gateBoxes = (ind.gates || []).map((g) => `<label class="tiny" style="display:flex;gap:6px;align-items:flex-start;margin-top:4px">
       <input type="checkbox" data-gate="${g.code}" data-ind="${ind.code}" style="width:auto;margin-top:3px">
       <span>${esc(g.code)} ${esc(g.when)}</span></label>`).join('');
@@ -851,9 +949,12 @@ async function tabInputs(body, sid) {
       <div class="ind-w">权重 ${num(ind.weight, 2)} · ${esc(ind.type)} · ${esc(ind.state === 'auto' ? '可自动取数' : ind.state === 'ready' ? '已齐备' : ind.state === 'blocked' ? '需外部模型' : '待录入')}</div>
       ${ind.state === 'blocked' ? `<div class="gate">${esc(ind.impl_reason || '')}</div>` : ''}
       ${inputs ? `<div class="mt">${inputs}</div>` : '<div class="tiny muted mt">该项无子变量（核查项/单值指标）</div>'}
-      ${ind.missing && ind.missing.length ? `<div class="tiny muted mt">缺：${ind.missing.join('、')}</div>` : ''}
+      ${gradeBox}
+      ${missingMain.length ? `<div class="tiny muted mt">缺：${missingMain.join('、')}</div>` : ''}
+      ${missingGrade.length ? `<div class="tiny muted mt">待判等级 ${missingGrade.length} 项（见上方折叠块）</div>` : ''}
       ${gateBoxes ? `<details class="mt"><summary class="tiny muted">门禁条件（勾选表示已确认触发）</summary>${gateBoxes}</details>` : ''}
-      <div class="row mt"><button class="mini" data-save="${ind.code}">保存</button></div>
+      ${hasManual ? `<div class="row mt"><button class="mini" data-save="${ind.code}">保存</button></div>`
+        : '<div class="tiny muted mt">该项没有人工输入项：数值由评价时自动取数（要改请改转写或上游等级）。</div>'}
     </div>`;
   }).join('');
 
@@ -939,7 +1040,7 @@ async function tabResults(body, sid) {
   const total = ev ? `
     <div class="panel mb"><div class="panel-b">
       <div class="row">
-        <div><div class="k small muted">加权部分和 W</div><div style="font-size:30px;font-weight:650">${ev.total_w === null || ev.total_w === undefined ? emptyCell : wOrNull(ev.total_w, 1)}</div></div>
+        <div><div class="k small muted">加权部分和 ${d === 'video' ? 'W' : 'P'}</div><div style="font-size:30px;font-weight:650">${ev.total_w === null || ev.total_w === undefined ? emptyCell : wOrNull(ev.total_w, 1)}</div></div>
         <div style="margin-left:26px"><div class="k small muted">覆盖率 C</div><div style="font-size:30px;font-weight:650">${num(ev.coverage_c, 3)}</div></div>
         <div style="margin-left:26px"><div class="k small muted">等级</div><div style="font-size:22px;margin-top:4px">${gradeBadge(ev.grade)}</div></div>
         <span class="spacer"></span>
@@ -956,7 +1057,15 @@ async function tabResults(body, sid) {
       ${list(ev.short_board).length ? `<div class="mt">${list(ev.short_board).map((x) => `<div class="axiom warn">${esc(x.rule)} → ${esc(x.effect)}</div>`).join('')}</div>` : ''}
     </div></div>` : '<div class="panel mb"><div class="panel-b muted">该域尚未计算</div></div>';
 
-  body.innerHTML = total + `
+  // 结果页原来只跟着 APP.domain 走，进页面看不到「另一域」的存在。
+  // 两域是并列的两条评价（AX17：不合成跨域总分），得给出切换入口。
+  const domainBar = `<div class="panel mb"><div class="panel-b"><div class="row">
+    <div class="chip ${d === 'video' ? 'on' : ''}" id="rs-video" style="cursor:pointer">视频域 · W</div>
+    <div class="chip ${d === 'audio' ? 'on' : ''}" id="rs-audio" style="cursor:pointer">音频域 · P</div>
+    <span class="spacer"></span>
+    <span class="small muted">两域各自成条、不合成跨域总分（AX17）；切到另一域看它自己的覆盖率与缺测</span>
+  </div></div></div>`;
+  body.innerHTML = domainBar + total + `
     <div class="panel"><div class="panel-h"><h2>分项结果</h2>
       <span class="small muted">${d === 'video' ? '视频域' : '音频域'} · 方案 ${esc(scheme.scheme.scheme_version)}</span></div>
       <div class="panel-b tight">${table([
@@ -971,6 +1080,10 @@ async function tabResults(body, sid) {
   ], rows, { empty: '尚未计算' })}</div></div>`;
 
   const pub = document.getElementById('btn-pub');
+  const rsV = document.getElementById('rs-video');
+  const rsA = document.getElementById('rs-audio');
+  if (rsV) rsV.onclick = () => { APP.domain = 'video'; tabResults(body, sid); };
+  if (rsA) rsA.onclick = () => { APP.domain = 'audio'; tabResults(body, sid); };
   if (pub) pub.onclick = async () => {
     try { await api.publish(sid, d); toast('已发布'); viewSessionDetail({ sid }); }
     catch (e) { toast(e.message, true); }
@@ -1514,6 +1627,8 @@ async function copyText(text) {
 const CHANNEL_LABEL = { local: ['本地预处理', 'info'], cloud: ['云端模型', 'warn'], none: ['不计划实现', 'gray'] };
 function capState(r) {
   if (r.channel === 'none') return badge('不适用', 'gray');
+  // 「只登记」不是「待配置」：配了地址也发不出去，这两件事不能合成一个黄标
+  if (r.status === 'registered') return badge('只登记 · 无发送器', 'gray');
   if (r.available) return badge(r.channel === 'cloud' ? '云端可用' : '本机可用', 'ok');
   return r.channel === 'cloud' ? badge('云端待配置', 'warn') : badge('本机不可用', 'bad');
 }
@@ -1527,7 +1642,9 @@ async function viewCapabilities() {
       <div class="row">
         ${badge(`可用 ${su.available}/${su.total}`, 'info')}
         ${badge(`本机 ${su.local_available}/${su.local_total}`, 'gray')}
-        ${badge(`云端 ${su.cloud_available}/${su.cloud_total}`, su.cloud_configured ? 'gray' : 'warn')}
+        ${badge(`云端可发 ${su.cloud_available}/${su.cloud_total}`, 'gray')}
+        ${su.sender_ready ? badge('asr 发送器已就绪', 'ok') : badge('asr 发送器待配置', 'warn')}
+        ${(su.cloud_registered || 0) ? badge(`${su.cloud_registered} 项只登记 · 点发送 400`, 'gray') : ''}
         ${su.cloud_configured ? badge('云端已配置', 'ok') : badge('云端未配置 · 任务只登记不发请求', 'warn')}
       </div>
     </div></div>

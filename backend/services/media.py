@@ -26,7 +26,10 @@ from services import ingest
 
 KIND_ALIASES = {
     'video': ('video', 'teacher_cam'),
-    'audio': ('audio', 'teacher_mic'),
+    # 音频默认不预设成「领夹轨」：单轨课堂录音里教师与学员都在同一个麦克风里，
+    # 一旦默认 teacher_mic，_hint_of 就会整轨判教师，说话人标签被全部覆盖，
+    # B6 的「邀答—应答」配对必然恒为 0。默认 other，让角色走文件名或说话人标签。
+    'audio': ('audio', 'other'),
     'slides': ('slides', 'slides'),
     'document': ('document', 'other'),
 }

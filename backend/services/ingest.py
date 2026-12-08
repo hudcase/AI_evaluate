@@ -105,7 +105,14 @@ def _run_step(step, asset, d, force):
         if not force and os.path.isfile(os.path.join(d, 'audio_analysis.json')):
             with open(os.path.join(d, 'audio_analysis.json'), encoding='utf-8') as f:
                 ana = json.load(f)
+            # 参数集换了版本就必须重算：帧长/步长/门限都从参数集来，沿用旧产物会
+            # 出现「参数集写着 40 ms、库里的产物是 25 ms 算的」这种对不上的情况。
+            old_pv = ((ana.get('method') or {}).get('paramset_version'))
+            if old_pv != loader.get().paramset_version:
+                ana = None
         else:
+            ana = None
+        if not ana:
             if not os.path.isfile(wav):
                 wav = pa.extract(path, wav)
             tau = float(loader.get().params['audio']['long_pause_tau_s'])

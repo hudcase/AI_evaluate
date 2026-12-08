@@ -17,6 +17,12 @@
   --fmt segments  : 直接返回 segments[]（走直通分支）
   --fail-whole    : 文件名是 whole.wav 时返回 500，用来验证「整段失败 → 退回切片」
   文件名含 fail     : 返回 500，用来验证重试与「失败不回退成待上云」
+
+  --script FILE   : 用台词剧本代替固定占位文本。JSON 形如
+                    {"lines": [{"t0": 0.5, "t1": 8.0, "text": "各位老师好。", "speaker": "spk0"}, ...]}
+                    时码按剧本的真实秒数给（整段发送时就是绝对时码，切片发送时超出片长的句子
+                    被裁掉——所以剧本模式应配 ONTO_ASR_WHOLE=always，否则每片都会拿到全剧）。
+                    这条只用于把「转写→指标」整条链跑起来，文本不是识别结果。
 """
 import argparse
 import json
@@ -87,9 +93,48 @@ def _payload(fmt, dur, name):
     return {'text': TEXT, 'duration': dur, 'model': 'mock-paraformer', 'timestamp': stamps}
 
 
+def _script_payload(script, dur):
+    """按剧本出整段转写：句子保留原时码，字级时间戳在句内均分。
+
+    与真实 funasr 的 verbose_json 同形（text + timestamp），所以下游的聚句、时码、
+    覆盖检查、话轮配对走的都是正式代码路径，mock 只替换了「识别」这一环。
+    """
+    dur = dur or 0.0
+    parts, stamps, segs = [], [], []
+    for ln in script.get('lines') or []:
+        txt = (ln.get('text') or '').strip()
+        if not txt:
+            continue
+        t0 = float(ln.get('t0') if ln.get('t0') is not None else 0.0)
+        t1 = float(ln.get('t1') if ln.get('t1') is not None else t0 + 1.0)
+        if dur and t0 >= dur:
+            continue
+        if dur:
+            t1 = min(t1, dur)
+        if t1 <= t0:
+            continue
+        plain = [c for c in txt if HAN.match(c)]
+        if not plain:
+            continue
+        step = (t1 - t0) * 1000.0 / len(plain)
+        k = 0
+        for c in txt:
+            if HAN.match(c):
+                stamps.append([int(t0 * 1000 + k * step), int(t0 * 1000 + (k + 1) * step)])
+                k += 1
+        parts.append(txt)
+        segs.append({'start': round(t0, 3), 'end': round(t1, 3), 'text': txt,
+                     'speaker': ln.get('speaker') or ''})
+    model = script.get('model') or 'mock-paraformer-script'
+    if script.get('mode') == 'segments':
+        return {'text': ''.join(parts), 'duration': dur, 'model': model, 'segments': segs}
+    return {'text': ''.join(parts), 'duration': dur, 'model': model, 'timestamp': stamps}
+
+
 class Handler(BaseHTTPRequestHandler):
     fmt = 'timestamp'
     fail_whole = False
+    script = None
 
     def log_message(self, *a):
         pass
@@ -123,7 +168,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {'error': 'mock 故意失败（文件名含 fail）'})
         if self.fail_whole and name.lower().startswith('whole'):
             return self._json(500, {'error': 'mock 故意让整段失败（--fail-whole）'})
-        self._json(200, _payload(self.fmt, _duration(data), name))
+        dur = _duration(data)
+        if self.script:
+            return self._json(200, _script_payload(self.script, dur))
+        self._json(200, _payload(self.fmt, dur, name))
 
 
 def main():
@@ -132,11 +180,18 @@ def main():
     ap.add_argument('--fmt', choices=('timestamp', 'segments'), default='timestamp')
     ap.add_argument('--fail-whole', action='store_true',
                     help='whole.wav 返回 500：验证「整段失败退回切片」')
+    ap.add_argument('--script', default='',
+                    help='台词剧本 JSON（句级 t0/t1/text），替代固定占位文本')
     a = ap.parse_args()
     Handler.fmt = a.fmt
     Handler.fail_whole = a.fail_whole
+    if a.script:
+        with open(a.script, 'r', encoding='utf-8') as f:
+            Handler.script = json.load(f)
     srv = ThreadingHTTPServer(('127.0.0.1', a.port), Handler)
-    print('mock funasr-server 监听 http://127.0.0.1:%d（fmt=%s）' % (a.port, a.fmt))
+    print('mock funasr-server 监听 http://127.0.0.1:%d（fmt=%s%s）'
+          % (a.port, a.fmt, '，剧本 %d 句' % len(Handler.script.get('lines') or [])
+             if Handler.script else ''))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
