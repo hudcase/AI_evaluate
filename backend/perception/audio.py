@@ -76,7 +76,11 @@ def extract(src, dst_wav, sr=TARGET_SR, start=None, dur=None):
     cmd += ['-i', src, '-vn', '-ac', '1', '-ar', str(sr), '-acodec', 'pcm_s16le', dst_wav]
     p = subprocess.run(cmd, capture_output=True)
     if p.returncode != 0:
-        raise RuntimeError('ffmpeg 抽取音频失败：%s' % p.stderr.decode('utf-8', 'replace')[:300])
+        # stderr 可能是空的（ffmpeg 起不来时就是空），所以 rc 一定要报出来：
+        # rc=2 是参数/输入问题，负数或 0xc0000135 一类是加载失败，排查路径完全不同。
+        err = p.stderr.decode('utf-8', 'replace')[:300].strip()
+        raise RuntimeError('ffmpeg 抽取音频失败（rc=%s%s）：%s'
+                           % (p.returncode, '，无 stderr' if not err else '', err))
     return dst_wav
 
 
@@ -113,6 +117,151 @@ def _frames(x, sr, frame_ms, hop_ms):
     n = 1 + (len(x) - fl) // hp
     idx = np.arange(fl)[None, :] + hp * np.arange(n)[:, None]
     return x[idx]
+
+
+# ---------------- 长音频：分块流式 ----------------
+# _frames() 会把整段音频展开成 n×fl 的矩阵。10 ms 步长下，2 小时 50 分就是 100 万帧 ×
+# 320 样本（≈1.3 TB），内存直接爆掉——这不是理论值，是把 167 MB 的 .m4a 抽成 16 kHz
+# 单声道后必然发生的事。所以长音频走分块：每块只构 120 s 的帧，算完即丢，只留
+# 每帧的 dB（100 万帧的 float32 也才 4 MB）和 F0 的抽样帧（≤4000 帧）。
+# 分块边界用 carry 补齐：上一块尾部 (frame_len-hop) 个样本接到下一块前面，
+# 保证跨块的帧仍是完整帧，帧序号连续。
+def _chunk_frames(path, sr, frame_ms, hop_ms, chunk_s=120.0):
+    """按块产出 (首帧全局序号, 帧矩阵)。与 _frames() 的切帧方式逐帧一致。"""
+    fl = int(sr * frame_ms / 1000)
+    hp = int(sr * hop_ms / 1000)
+    block = max(int(sr * chunk_s), fl * 4)
+    carry = np.zeros(0, dtype=np.float32)
+    k0 = 0
+    with wave.open(path, 'rb') as w:
+        ch, sw = w.getnchannels(), w.getsampwidth()
+        if sw != 2:
+            raise RuntimeError('仅支持 16 bit PCM wav，当前 %d bit' % (8 * sw))
+        while True:
+            raw = w.readframes(block)
+            if not raw:
+                break
+            data = np.frombuffer(raw, dtype='<i2').astype(np.float32) / 32768.0
+            if ch > 1:
+                data = data.reshape(-1, ch).mean(axis=1)
+            buf = np.concatenate([carry, data]) if carry.size else data
+            if buf.size < fl:
+                carry = buf
+                continue
+            n = 1 + (buf.size - fl) // hp
+            idx = np.arange(fl)[None, :] + hp * np.arange(n)[:, None]
+            yield k0, buf[idx]
+            k0 += n
+            carry = buf[n * hp:]
+    return
+
+
+def stream_db(path, sr, frame_ms, hop_ms, chunk_s=120.0):
+    """逐帧 dB 序列（全帧，不抽样）。100 万帧也只占 4 MB。"""
+    parts = []
+    for _, fr in _chunk_frames(path, sr, frame_ms, hop_ms, chunk_s):
+        rms = np.sqrt((fr ** 2).mean(axis=1))
+        parts.append(20 * np.log10(np.maximum(rms, 1e-8)))
+    if not parts:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(parts)
+
+
+def _segments_from_db(db, p, frame_ms, hop_ms):
+    """与 vad() 后半段完全相同的判据，只是输入换成已算好的 dB 序列。"""
+    if db.size == 0:
+        return [], 0.0, -60.0
+    floor = float(np.percentile(db, 10))
+    thr = floor + float(p['vad_db_over_floor'])
+    hot = db > thr
+    hop_s = hop_ms / 1000.0
+    segs = []
+    i = 0
+    while i < len(hot):
+        if hot[i]:
+            j = i
+            while j + 1 < len(hot) and hot[j + 1]:
+                j += 1
+            segs.append([i * hop_s, (j + 1) * hop_s + (frame_ms - hop_ms) / 1000.0])
+            i = j + 1
+        else:
+            i += 1
+    merged = []
+    for s in segs:
+        if merged and s[0] - merged[-1][1] < float(p['vad_min_gap_s']):
+            merged[-1][1] = s[1]
+        else:
+            merged.append(s)
+    merged = [s for s in merged if s[1] - s[0] >= float(p['vad_min_speech_s'])]
+    total = sum(s[1] - s[0] for s in merged)
+    return [[round(a, 2), round(b, 2)] for a, b in merged], round(total, 2), round(floor, 2)
+
+
+def _wav_info(path):
+    with wave.open(path, 'rb') as w:
+        return w.getnframes(), w.getframerate(), w.getnchannels(), w.getsampwidth()
+
+
+def f0_stream(path, sr, params=None, max_frames=4000, chunk_s=120.0):
+    """自相关基频，抽样帧数与原 f0() 相同（stride = 总帧数 // max_frames）。
+
+    抽样规则一字不差：全局帧号能被 stride 整除的帧才进计算，因此结果与
+    一次性 _frames()[::stride] 等价（330 s 的演示音频已逐项对过账）。
+    """
+    p = dict(_params()[0] if params is None else params)
+    frame_ms, hop_ms = float(p['f0_frame_ms']), float(p['f0_hop_ms'])
+    fl = int(sr * frame_ms / 1000)
+    hp = int(sr * hop_ms / 1000)
+    n_total, sr2, _, _ = _wav_info(path)
+    if sr2 != sr:
+        sr = sr2
+    n_frames = 1 + (n_total - fl) // hp if n_total >= fl else 0
+    if n_frames <= 0:
+        return None
+    stride = max(1, n_frames // max_frames)
+    picked = []
+    for k0, fr in _chunk_frames(path, sr, frame_ms, hop_ms, chunk_s):
+        off = (-k0) % stride
+        if off < fr.shape[0]:
+            picked.append(fr[off::stride])
+    if not picked:
+        return None
+    fr = np.concatenate(picked)
+    return _f0_stats(fr, sr, p)
+
+
+def _f0_stats(fr, sr, p):
+    """自相关基频统计（原 f0() 的核心，输入是已抽样的帧矩阵）。"""
+    fmin, fmax = float(p['f0_min_hz']), float(p['f0_max_hz'])
+    periodicity = float(p['voiced_periodicity_min'])
+    fr = fr - fr.mean(axis=1, keepdims=True)
+    rms = np.sqrt((fr ** 2).mean(axis=1))
+    db = 20 * np.log10(np.maximum(rms, 1e-8))
+    floor = float(np.percentile(db, 10))
+    thr = floor + float(p['vad_db_over_floor'])
+    n = 2 * fr.shape[1]
+    spec = np.fft.rfft(fr, n, axis=1)
+    ac = np.fft.irfft(spec * np.conjugate(spec), n, axis=1)[:, :fr.shape[1]]
+    lag_min = max(1, int(sr / fmax))
+    lag_max = min(fr.shape[1] - 1, int(sr / fmin))
+    if lag_max <= lag_min:
+        return None
+    hit = ac[:, lag_min:lag_max + 1]
+    peak = np.argmax(hit, axis=1) + lag_min
+    conf = hit[np.arange(hit.shape[0]), peak - lag_min] / np.maximum(ac[:, 0], 1e-9)
+    voiced = (conf >= periodicity) & (db > thr)
+    hz = np.where(voiced, sr / np.maximum(peak, 1), 0.0)
+    hz = hz[hz > 0]
+    if hz.size == 0:
+        return {'voiced_frames': 0, 'total_frames': int(fr.shape[0]),
+                'voiced_ratio': 0.0, 'ref_hz': None, 'p10_hz': None, 'p90_hz': None,
+                'frame_ms': float(p['f0_frame_ms']), 'hop_ms': float(p['f0_hop_ms'])}
+    return {'voiced_frames': int(hz.size), 'total_frames': int(fr.shape[0]),
+            'voiced_ratio': round(hz.size / float(fr.shape[0]), 4),
+            'ref_hz': round(float(np.median(hz)), 1),
+            'p10_hz': round(float(np.percentile(hz, 10)), 1),
+            'p90_hz': round(float(np.percentile(hz, 90)), 1),
+            'frame_ms': float(p['f0_frame_ms']), 'hop_ms': float(p['f0_hop_ms'])}
 
 
 def vad(sr, x, params=None):
@@ -195,14 +344,24 @@ def f0(sr, x, params=None, max_frames=4000):
 
 
 def analyze(wav_path, tau=None):
+    """整段声学分析。长音频按块流式处理，不改判据、不改结果。
+
+    以前这里 read_wav 一次性读入并 _frames 全量切帧，330 s 的演示音频没问题，
+    但 2 小时 50 分的真实课堂会直接吃满内存（见 _chunk_frames 的注释）。
+    现在只保留每帧 dB 与抽样后的 F0 帧，常量内存。
+    """
     if not available():
         raise RuntimeError('numpy 不可用，无法做音频分析')
     p, pv, fallback = _params()
     if tau is None:
         tau = float(p['long_pause_tau_s'])
-    sr, x = read_wav(wav_path)
-    dur = len(x) / float(sr)
-    segs, speech_total, floor = vad(sr, x, p)
+    n_total, sr, _ch, _sw = _wav_info(wav_path)
+    dur = n_total / float(sr) if sr else 0.0
+    # 短音频一次读完（与旧路径逐字节等价，便于对账）；长音频 120 s 一块
+    chunk_s = max(30.0, dur + 1.0) if dur <= 600.0 else 120.0
+    db = stream_db(wav_path, sr, float(p['vad_frame_ms']), float(p['vad_hop_ms']), chunk_s)
+    segs, speech_total, floor = _segments_from_db(
+        db, p, float(p['vad_frame_ms']), float(p['vad_hop_ms']))
     pauses = []
     for a, b in zip(segs, segs[1:]):
         g = b[0] - a[1]
@@ -218,7 +377,7 @@ def analyze(wav_path, tau=None):
         'long_pauses': len(pauses),
         'long_pause_total_s': round(sum(pauses), 2),
         'longest_pause_s': max(pauses) if pauses else 0,
-        'f0': f0(sr, x, p),
+        'f0': f0_stream(wav_path, sr, p, chunk_s=chunk_s),
         'method': {'frame_ms': float(p['vad_frame_ms']), 'hop_ms': float(p['vad_hop_ms']),
                    'db_over_floor': float(p['vad_db_over_floor']),
                    'min_speech_s': float(p['vad_min_speech_s']),

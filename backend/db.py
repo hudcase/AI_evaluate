@@ -115,20 +115,36 @@ def scalar(sql, params=None):
 
 def execute(sql, params=None):
     c = conn()
-    with c.cursor() as cur:
-        n = cur.execute(sql, params or ())
-    c.commit()
-    return n
+    try:
+        with c.cursor() as cur:
+            n = cur.execute(sql, params or ())
+        c.commit()
+        return n
+    except Exception:
+        # 写失败必须回滚：连接是线程复用的，autocommit=False 下一条 SELECT 会带着
+        # 这次未提交的事务（表锁不释放），后续请求全部卡到超时，看起来像「服务假死」。
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
 
 
 def executemany(sql, seq):
     if not seq:
         return 0
     c = conn()
-    with c.cursor() as cur:
-        n = cur.executemany(sql, seq)
-    c.commit()
-    return n
+    try:
+        with c.cursor() as cur:
+            n = cur.executemany(sql, seq)
+        c.commit()
+        return n
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
 
 
 class Tx:

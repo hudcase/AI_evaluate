@@ -117,6 +117,39 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
      -F file=@sample.wav -F model=paraformer -F response_format=verbose_json
 ```
 
+**本机自建（`tools/local_asr_server.py`，CPU 可跑，零 torch）**
+
+没有 GPU、也不想为演示装 torch 时的选择：sherpa-onnx 上的 paraformer-zh(int8) +
+CT-transformer 标点 + pyannote/CAM++ 说话人分离，全部 onnx，**契约与 funasr-server 一致**，
+所以 `cloud_asr.py` 的 funasr 分支一行不改就能接。它不是 mock——文本是真识别结果。
+
+```bash
+pip install --target D:/tmp/asrstack sherpa-onnx onnxruntime numpy     # 约 60 MB
+# 模型（约 550 MB，放到同一个根目录，目录名见 --models 的默认映射）
+#   sherpa-onnx-paraformer-zh-2023-09-14/{model.int8.onnx,tokens.txt}
+#   sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12/model.onnx
+#   sherpa-onnx-pyannote-segmentation-3-0/model.onnx
+#   3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
+PYTHONPATH=D:/tmp/asrstack python backend/tools/local_asr_server.py \
+    --port 8801 --models D:/tmp/asr-models --threads 8 --warm
+```
+
+实测（16 核 CPU、300 s 片、16 kHz 单声道）：
+
+| 环节 | 用时 | 折算 |
+| --- | --- | --- |
+| 识别（paraformer int8） | 18–20 s / 300 s 片 | **15–16× 实时** |
+| 加标点（CT-transformer） | < 1 s / 片 | — |
+| 说话人分离（pyannote+CAM++） | 33–37 s / 300 s 片 | 最慢的一环，约占总时长 2/3 |
+
+两条与实现绑定的经验：
+
+1. **标点模型不能省**。B6 靠「？」认问句，没有标点等于把邀答数判成 0；paraformer 本身不出标点。
+2. **片内不要固定 `num_clusters=2`**。一片 300 s 里常常只有一个人在说，硬聚成 2 簇会把同一个人
+   劈成两个「说话人」，之后按累计时长判教师就会判反。这里用阈值聚类，再用 CAM++ 嵌入把片内簇号
+   映射到全局锚点（`chunk_000` 清空锚点），跨片标签才连续——这正是 §3.1 说的「切片时每片各自聚类」
+   的补救办法。
+
 **阿里云百炼（dashscope）**
 
 无需部署，但要准备一个服务端能下载的地址：
@@ -126,6 +159,10 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 - 注意 DashScope 单次只收 1 个 URL，且 URL 里的中文/空格要 URL 编码（代码已 `quote`）。
 
 ### 步骤 1：配置
+
+两种写法，**环境变量优先**：`set ONTO_CLOUD_KEY=sk-…` 临时生效；或者写进
+`conf/cloud.local.json`（`{"base": …, "key": …, "asr_model": "paraformer-v2"}`，字段见
+`docs/06` §7.2），不用每次开窗都设一遍。文件含明文密钥，`.gitignore` 已排除。
 
 | 环境变量 | 说明 | 示例 |
 | --- | --- | --- |
@@ -141,10 +178,27 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 | `ONTO_ASR_TIMEOUT` | 单片超时 / 轮询上限（秒），默认 180 | `180` |
 | `ONTO_ASR_RETRY` | 单片失败重试次数，默认 2 | `2` |
 | `ONTO_ASR_SPK` | 是否请求说话人分离，默认 `0`（关） | `0` |
-| `ONTO_ASR_FILE_BASE` | **仅 dashscope**：切片目录的 HTTP 前缀 | `https://oss…/asr/` |
+| `ONTO_ASR_FILE_BASE` | **仅 dashscope**：切片目录的 HTTP 前缀；**留空则走官方临时上传** | `https://oss…/asr/` |
+| `ONTO_ASR_UPLOAD` | `auto`（默认，有 FILE_BASE 用它、没有就临时上传）/ `filebase` / `policy` | `auto` |
+| `ONTO_ASR_WHOLE_HARD_S` | dashscope 单段硬上限，默认 6600（paraformer-v2 官方限制） | `6600` |
 
 `ONTO_CLOUD_BASE`/`KEY` 不配时，`/api/cloud/status` 报 `configured=false`，任务可以照常登记，
 但**任何接口都不会发出请求**；点「发送」返回 409 `CLOUD_NOT_CONFIGURED`，任务状态不变。
+
+#### 1.1 片怎么送到云端：两条路，别自己搭公网
+
+| | 自有文件宿主（`ONTO_ASR_FILE_BASE`） | 官方临时上传（默认，`ONTO_ASR_UPLOAD=auto` 且 FILE_BASE 为空） |
+| --- | --- | --- |
+| 前提 | 把 `asr_chunks/<hint>/` 映射到 OSS 或内网静态服务 | 只要一个 API Key |
+| 每片动作 | 直接把 `https://…/chunk_000.wav` 交给 `file_urls` | `getPolicy` → multipart 传到临时 OSS → 得到 `oss://…` |
+| 额外请求头 | 无 | `X-DashScope-OssResourceResolve: enable`（少了会报「URL 不合法」） |
+| 有效期 | 自己管 | 文件 48 h、凭证 300 s（每片现取现用） |
+| 适用 | 长期跑、批量回灌 | 评审演示、本机没有公网存储 |
+
+临时上传的单片上限由 `getPolicy` 返回的 `max_file_size_mb` 决定（300 s 的 16 kHz 单声道约 9.6 MB，
+远低于上限），代码在超过时会直接拒绝而不是让服务端 413。**整段送还有一条硬限制**：
+paraformer-v2 单段只吃 6600 s，`whole_allowed()` 里单列了一条判据——2 h 50 min 这种必须切片，
+否则会白等一轮超时再退。
 
 ### 步骤 2：跑预处理，拿到 16 kHz 副本
 
@@ -279,6 +333,32 @@ python backend/tools/verify_asr_chain.py --mode whole-fallback  # 整段 500 →
 它验证的是发送器与归一化，**不是识别精度**。精度只能在真实 Paraformer 上测：
 用同一段人工转写音频跑 `funasr-server`，对比句数与字错率，再决定是否切 FireRedASR。
 
+**dashscope 单验（只花钱、不建任务、不写库）**
+
+```bash
+set ONTO_CLOUD_KEY=sk-xxxxxxxx
+python backend/tools/dashscope_check.py --policy-only     # 只验 Key 与上传凭证，0 花费
+python backend/tools/dashscope_check.py                   # 切 20 s 真音频，走完整四步
+```
+
+它把「凭证 → 临时上传 → 提交（带 oss 解析头）→ 轮询 → 取回句子」逐段打点，
+任何一段失败都能立刻看出是哪一段，不必等 35 片跑完才报错。20 s 音频约 ¥0.0016。
+
+**实测记录（2026-12-08，真实课堂录音 2 h 50 min）**
+
+| 项目 | 实测值 |
+| --- | --- |
+| 素材 | `培训资源/2/AI相关产业及华为转型分享.m4a`，10255.6 s，48 kHz 立体声，167 MB |
+| 任务 | `CT-20261208095721-b9f75e`，`已回填`，发送 **310.5 s** |
+| 请求 | 35 次（`ONTO_ASR_WHOLE=auto` 因 >6600 s 硬限而切片），**35/35 成功**，`audio.mode=chunked` |
+| 归一化 | **1221 句 / 40341 字**，时码覆盖 **90.8%**（9312/10256 s），`role_source=diarization` |
+| 角色 | teacher 1164 句 / student 57 句（spk0 按累计时长判教师，标 `inferred`，需复核） |
+| 计分 | `C_w=0.22 / P=10.1`：B1 271.28 字/分 → 73.4；B6 x=0.064 → 6.4；其余 5 项缺人工量 |
+| 费用 | 约 ¥0.82（0.00008 元/秒 × 10255 s） |
+
+顺带修掉一个取数 bug：B1 原来「句子只要和 30 s 窗有重叠就把整句字数记进这个窗」，跨窗句子被记两次，
+2 h 50 min 录音被抬到 345.63 字/分（p90 462）；改成按重叠比例摊字后 271.28 字/分（p90 315.3）。
+
 **边界（不联网）**
 
 ```bash
@@ -290,12 +370,14 @@ ONTO_MYSQL_DB=onto_smoke python backend/tests/smoke.py --spawn
 
 ## 六、已知限制
 
-1. **没有在真实 Paraformer 上跑过**。链路用假服务验证到「时码、角色、落库」都对，
-   但真实返回的字段细节（尤其打包版 `funasr-server` 的 `verbose_json` 结构）仍需首次对接时核一遍
-   `/openapi.json`。
-2. **dashscope 未验证**。代码按官方 HTTP 契约写（异步头、轮询、结果下载），但缺少 OSS 与 Key，
-   实际只走到「未配置 → 拒绝」这一步。整段优先的分支是在 funasr 上验的（`--mode whole`），
-   dashscope 的 `whole.wav` 能不能被 `FILE_BASE` 映射到，要等真配了 OSS 才敢说通。
+1. **dashscope 已真跑通，但只跑过 paraformer-v2**。2026-12-08 用真实 Key 跑 2 h 50 min 课堂录音：
+   35 片全成功、310.5 s、1221 句、覆盖率 90.8%（明细见 §五「实测记录」）。**打包版 `funasr-server`
+   的 `verbose_json` 仍未核**——我们跑的是自己写的同契约服务（`tools/local_asr_server.py`），
+   字段形状对齐的是 funasr 的公开契约，不是那个包的实现。
+2. **自建服务的内存边界要看清**。300 s 片（9.6 MB）很稳；**整段 313 MB 走 multipart 会卡死**：
+   发送侧要把整个文件读进内存再拼 multipart（约 626 MB），服务侧还要 split 出副本，
+   本机只剩 1.4 GB 可用内存时实测 4 分钟无响应。所以自建一律切片（`ONTO_ASR_WHOLE=never`），
+   整段优先只对 dashscope 有意义。
 3. **说话人分离默认关**。开 `ONTO_ASR_SPK=1` 需要服务端有 CAM++ 权重，且 dashscope 仅支持单声道；
    单轨场次开了也只能得到匿名 `spk0/spk1`，仍要人确认谁是教师。
 4. **切片不跨片合并句子**。片边界正好切断一句话时，会出现两个短句；时码不错，只是碎。
@@ -303,8 +385,9 @@ ONTO_MYSQL_DB=onto_smoke python backend/tests/smoke.py --spawn
    自建 funasr 仍是切片，接缝处的碎句要在复核时看一眼。
 5. **不做文本脱敏**。转写落库是原文；`embedding`/`llm_score` 要出校时才需要 NER 替换
    （清单里「机构脱敏规则」目前是 `warn`）。
-6. **异步不足**。发送是同步 HTTP 请求：整段模式一次请求等数分钟，切片模式 90 分钟音频约 18 片。
-   浏览器切走再回来刷新即可，但没有后台队列——这是刻意的：上云层仍是"预留"，等真接入再决定要不要入库做状态机。
+6. **异步不足**。发送是同步 HTTP 请求：实测 2 h 50 min 录音、35 片、**310.5 s** 才返回。
+   请求期间界面上的任务停在「上云中」，浏览器切走再回来刷新即可（状态与结果都落盘，客户端断开不影响
+   服务端跑完）；但没有后台队列与进度条——这是刻意的：要上队列就得连状态机一起做，等确认长期使用再动。
 
 ---
 

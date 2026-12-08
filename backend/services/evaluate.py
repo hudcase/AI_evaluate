@@ -887,6 +887,9 @@ def readiness(sid, domain):
             except Exception:
                 extra_parts = []
         parts = parts + [p['var'] for p in extra_parts]
+        # 哪些变量是「系统算出来的」——前端据此把输入框换成只读值块，
+        # 否则人会以为 271.28 字/分可以随手改，改完还以为是自己算的。
+        auto_vars = tuple(calculators.AUTO_VARS.get((domain, code), ()))
         missing = [p for p in parts if values.get(p) is None]
         auto_ok = False
         if (domain, code) in calculators.AUTO:
@@ -913,12 +916,15 @@ def readiness(sid, domain):
                     'gates': [{'code': g['code'], 'when': g.get('when'), 'effect': g.get('effect'),
                                'reason': g.get('reason'), 'drop_parts': g.get('drop_parts')}
                               for g in (ind.get('gates') or [])],
-                    'parts': ([{'var': p['var'], 'label': p.get('label'), 'unit': p.get('unit'), 'w': p.get('w')}
+                    'parts': ([{'var': p['var'], 'label': p.get('label'), 'unit': p.get('unit'),
+                                'w': p.get('w'), 'auto': p['var'] in auto_vars}
                                for p in (ind.get('parts') or [])] +
                               [{'var': c['var'], 'label': '封顶判据 ' + c.get('reason', ''), 'unit': 'ratio',
-                                'w': 0} for c in (ind.get('caps') or [])] +
+                                'w': 0, 'auto': True} for c in (ind.get('caps') or [])] +
                               [{'var': p['var'], 'label': p['label'], 'unit': p.get('unit'),
-                                'w': round(p.get('w') or 0, 3), 'grade': True} for p in extra_parts]),
+                                'w': round(p.get('w') or 0, 3), 'grade': True, 'auto': False}
+                               for p in extra_parts]),
+                    'auto_vars': list(auto_vars),
                     'missing': missing, 'state': state, 'auto': auto_ok})
     return {'domain': domain, 'scheme_version': scheme['scheme_version'],
             'paramset_version': ctx['paramset_version'], 'paramset_frozen': ctx['paramset_frozen'],

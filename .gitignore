@@ -9,6 +9,9 @@ vendor/numpy/
 vendor/numpy.libs/
 vendor/models/
 
+# 本地云端配置（含明文密钥，绝不入库）
+conf/cloud.local.json
+
 # 派生物、日志、浏览器 profile
 *.log
 ui-profile/

@@ -206,7 +206,21 @@ def _sha256(path):
 
 
 def configured():
-    return bool(config.CLOUD_BASE and config.CLOUD_KEY)
+    """能不能真发请求。
+
+    自建 funasr 可以无鉴权（docs/09 步骤 1 也这么写），所以有地址就算接通；
+    dashscope 必须有 Key。以前一律要求 KEY，结果自建服务明明活着却被判「未配置」，
+    点发送直接 409——那是把「没配密钥」和「没接服务」混成一件事。
+    """
+    base = config.CLOUD_BASE or ''
+    if not base:
+        return False
+    if config.CLOUD_KEY:
+        return True
+    low = base.lower()
+    if 'dashscope' in low or 'aliyuncs' in low or (config.ASR_PROVIDER or '') == 'dashscope':
+        return False
+    return True
 
 
 def status():
@@ -217,7 +231,9 @@ def status():
         'base': config.CLOUD_BASE or None,
         'api_key_set': bool(config.CLOUD_KEY),
         'reason': None if configured() else
-                  '未配置 ONTO_CLOUD_BASE / ONTO_CLOUD_KEY：任务可以照常构造与登记，但不会发出任何请求。',
+                  ('未配置 ONTO_CLOUD_BASE：任务可以照常构造与登记，但不会发出任何请求。'
+                   if not config.CLOUD_BASE else
+                   'dashscope 需要 ONTO_CLOUD_KEY：任务可以照常构造与登记，但不会发出任何请求。'),
         'modules': MODULES,
         # 发送器现状：只有 asr 接了真实后端，其余模块仍是登记态（不假装能跑）
         'sender': {
@@ -233,6 +249,16 @@ def status():
             'retry': config.ASR_RETRY,
             'spk': config.ASR_SPK,
             'file_base_set': bool(config.ASR_FILE_BASE),
+            # dashscope 怎么把片送上去：自有文件宿主 / 官方临时上传 / 两条都不通
+            'upload': ('filebase' if config.ASR_FILE_BASE and
+                       (config.ASR_UPLOAD or 'auto') != 'policy'
+                       else 'policy' if (config.ASR_UPLOAD or 'auto') in ('auto', 'policy')
+                       else 'missing'),
+            'upload_note': ('切片目录映射到自有 OSS/静态服务，服务端直接下载' if config.ASR_FILE_BASE
+                            and (config.ASR_UPLOAD or 'auto') != 'policy'
+                            else '每次 getPolicy 取临时凭证 → 传临时 OSS → 用 oss:// 地址（48 h 有效），'
+                                 '不需要自有公网存储；调用要带 X-DashScope-OssResourceResolve: enable'),
+            'whole_hard_s': config.ASR_WHOLE_HARD_S,
             'note': 'asr 任务可发送；ocr / vision / embedding / llm_score 仍只登记，不发请求。',
         },
         'rules': [

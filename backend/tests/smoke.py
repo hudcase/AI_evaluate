@@ -873,10 +873,39 @@ def main():
 
     proc = None
     if a.spawn:
-        env = dict(os.environ, ONTO_PORT=str(PORT))
+        # 端口上已经有人在应答 = 上一次的实例没退干净（冒烟被杀、或父进程被关掉后子进程还在）。
+        # 这时候再 spawn，子进程绑定端口失败会立刻退出，而下面的健康检查照样通过——
+        # 于是整套用例其实跑在旧进程上。旧进程的父进程已死，它的标准句柄是坏的，
+        # 拉 ffmpeg 会返回「rc 非 0 且 stderr 为空」，预处理/上云前置项就莫名其妙地红。
+        # 与其跑在别人的进程上，不如直接拒绝，让人先把残留清掉。
+        alive = False
+        try:
+            alive = http('GET', '/api/health', expect=200)[0]
+        except Exception:
+            alive = False
+        if alive:
+            print('端口 %d 上已有实例在应答（多半是上一次冒烟没退干净）。' % PORT)
+            print('请先关掉它：双击「停止服务.bat」，或者换个端口：--port 8789。')
+            print('不这样做的话，用例会跑在那个旧进程上，结果不可信。')
+            return 2
+        # 冒烟必须在「未配置云端」的净态下跑：本机若配了 conf/cloud.local.json，
+        # 这里显式清空地址/密钥、并把配置文件指到不存在的路径，
+        # 否则 cloud_status 会看到真实 Key 而误报。
+        env = dict(os.environ, ONTO_PORT=str(PORT), ONTO_CLOUD_BASE='', ONTO_CLOUD_KEY='',
+                   ONTO_CLOUD_PROVIDER='',
+                   ONTO_CLOUD_CONF=os.path.join(BACKEND, 'tests', 'no-cloud.json'))
         proc = subprocess.Popen([sys.executable, os.path.join(BACKEND, 'app.py')], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(60):
+            if proc.poll() is not None:
+                err = b''
+                try:
+                    err = proc.stderr.read() or b''
+                except Exception:
+                    pass
+                print('服务启动即退出（rc=%s）：%s' % (proc.returncode,
+                                                 err.decode('utf-8', 'replace')[-800:]))
+                return 2
             try:
                 if http('GET', '/api/health', expect=200)[0]:
                     break

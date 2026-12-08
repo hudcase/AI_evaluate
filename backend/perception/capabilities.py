@@ -20,6 +20,11 @@ import os
 
 import config
 
+# 有真实发送器的模块：只有 asr（`services/cloud_asr.py`，自建 funasr / dashscope 两个后端）。
+# 其余模块只有载荷、门禁与登记，点「发送」一律 400。这两类必须在矩阵里分开——
+# 否则云端一配置，七项全变「可用」，等于替对接方许了一个没兑现的诺。
+SENDER_MODULES = {'asr': 'services/cloud_asr.py'}
+
 
 def _try(mod):
     try:
@@ -32,10 +37,13 @@ def _try(mod):
 CLOUD_CAPS = [
     {'code': 'asr', 'name': '课堂语音转写', 'module': 'asr',
      'affects': ['audio/A', 'audio/B1', 'audio/B4', 'audio/B5', 'audio/B6', 'video/C1'],
-     'reason': '本地不做 ASR 推理：只产出 16 kHz 单声道副本与 VAD 切分，转写由云端模型完成。'
-               '未配云端时可用「导入转写」（SRT/JSON/纯文本 + 时码）补位。',
-     'fix': '在「上云清单」页提交 asr 任务（先配 ONTO_CLOUD_BASE / ONTO_CLOUD_KEY）；'
-            '回填结果是候选，需在「证据与复核」确认后才计分'},
+     'reason': '本地不做 ASR 推理：只产出 16 kHz 单声道副本与 VAD 切分，转写由模型完成。'
+               '已接真实发送器（自建 funasr / 阿里云 paraformer-v2），整段超 6600 s 自动切片；'
+               '未接入时可用「导入转写」（SRT/JSON/TSV/带时码文本 + [师]/[生] 角色）补位。',
+     'ready_note': '发送器已就绪：{provider}。回填结果为「候选」，核对后才参与 B1/B4/B6/C1 计分。',
+     'fix': 'dashscope：ONTO_CLOUD_BASE=https://dashscope.aliyuncs.com + ONTO_CLOUD_KEY=sk-…；'
+            '自建：ONTO_CLOUD_BASE=http://内网地址:8000，无需密钥；'
+            '无外网时可用 tools/local_asr_server.py 在本机跑（需另装 sherpa-onnx，见 docs/09）'},
     {'code': 'ocr', 'name': '课件与板书文字识别', 'module': 'ocr',
      'affects': ['video/A5'],
      'reason': '本地无 OCR 模型；念读判据要比对 ASR 文本与课件文字，只能在云端做。',
@@ -74,6 +82,16 @@ def _cloud_state():
         return False, {}, {}
 
 
+def _provider_of(code):
+    """「提供方」要能看出用的是哪家、哪个型号，而不是只说一句「云端」。"""
+    if code != 'asr':
+        return '云端 · %s' % (config.CLOUD_PROVIDER or config.CLOUD_BASE or '已配置')
+    base = (config.CLOUD_BASE or '').lower()
+    dash = 'dashscope' in base or 'aliyuncs' in base or config.ASR_PROVIDER == 'dashscope'
+    model = config.ASR_MODEL or ('paraformer-v2' if dash else 'paraformer')
+    return ('阿里云 DashScope · %s' % model) if dash else ('自建 funasr · %s' % model)
+
+
 def matrix():
     ffmpeg, ff_src = config.find_ffmpeg()
     ffprobe, fp_src = config.find_ffprobe()
@@ -106,18 +124,37 @@ def matrix():
 
     for c in CLOUD_CAPS:
         mod = modules.get(c['module']) or {}
-        ready = bool(cloud_ok and mod)
-        provider = ('云端 · %s' % (config.CLOUD_PROVIDER or config.CLOUD_BASE or '已配置')) if ready else ''
+        has_sender = c['module'] in SENDER_MODULES
+        # 三态之外还有一个更根本的维度：有没有发送器。
+        # registered = 只有载荷与门禁，配什么都发不出去；pending = 有发送器但没配置；
+        # ready = 真能发请求。先判发送器，再判配置，顺序不能倒。
+        if not has_sender:
+            status = 'registered'
+        elif cloud_ok and mod:
+            status = 'ready'
+        else:
+            status = 'pending'
+        ready = status == 'ready'
+        provider = _provider_of(c['code']) if status == 'ready' else ''
         fix = c['fix']
-        if not cloud_ok:
-            fix = '先配置 ONTO_CLOUD_BASE / ONTO_CLOUD_KEY（当前未配置，模块内不发任何请求）；' + fix
+        if status == 'registered':
+            fix = '点「发送」返回 400（本版只实现了 asr 的发送器）；' + fix
+        reason = c['reason']
+        if status == 'ready':
+            note = (c.get('ready_note') or '').format(provider=provider)
+            reason = note or reason
+        elif status == 'pending':
+            reason = '尚未接入（发送器已实现，配好地址即用）：' + reason
+        else:
+            reason = '只登记、不发请求：' + reason
         items.append({
             'code': c['code'], 'channel': 'cloud', 'name': c['name'],
-            'available': ready, 'provider': provider,
+            'available': ready, 'provider': provider, 'status': status,
+            'sender': SENDER_MODULES.get(c['module'], ''),
             'cloud_module': c['module'],
             'cloud_module_name': mod.get('name'),
             'cloud_gates': gates.get(c['module'], []),
-            'reason': c['reason'] if ready else ('云端未接入：' + c['reason']),
+            'reason': reason,
             'affects': c['affects'], 'fix': fix,
         })
 
@@ -140,10 +177,15 @@ def matrix():
             'cloud_available': sum(1 for i in cloud_items if i['available']),
             'cloud_total': len(cloud_items),
             'cloud_configured': cloud_ok,
+            'cloud_registered': sum(1 for i in cloud_items if i['status'] == 'registered'),
+            'sender_ready': sum(1 for i in cloud_items if i['status'] == 'ready'),
+            'sender_total': sum(1 for i in cloud_items if i['sender']),
         },
         'channels': {
             'local': '本地预处理：解码、抽音频、重采样、VAD、F0、抽帧、人脸打码（不需要模型）',
-            'cloud': '云端模型：ASR、OCR、姿态/头姿、学生状态、活动分类、句向量、话语评分（只接收派生数据）',
+            'cloud': '云端模型：asr 已有真实发送器（自建 funasr / dashscope paraformer-v2）；'
+                     'ocr、姿态/头姿、学生状态、活动分类、句向量、话语评分只有载荷与门禁，'
+                     '点发送返回 400',
             'none': '明确不做：虹膜注视（可行性批注已判不可行）',
         },
     }

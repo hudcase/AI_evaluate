@@ -94,8 +94,12 @@ def _overlap(a0, a1, b0, b1):
 def calc_audio_b1(sid, ind):
     ana = audio_analysis(sid)
     utts = [u for u in transcript_utterances(sid) if u.get('speaker_role') == 'teacher']
-    if not ana or not utts:
-        return None, '缺少 VAD 产物或教师转写'
+    # 两个前置分开报：VAD 已经跑过时说「缺少 VAD 产物」会把人引到错的方向，
+    # 缺的其实是转写（云端 ASR 未接入 / 没导入转写）。
+    if not ana:
+        return None, '缺少 VAD 产物：先对音频跑预处理（probe + audio + vad）'
+    if not utts:
+        return None, '缺少教师转写：转写未获得（云端 ASR 未接入，或未导入转写）'
     cov = transcript_coverage(sid)
     if not cov['enough']:
         return None, ('转写只覆盖 %.0f%% 的时长（%.0fs / %.0fs），不足以计算语速；'
@@ -114,12 +118,23 @@ def calc_audio_b1(sid, ind):
         sp = sum(_overlap(w0, w1, a, b) for a, b in segs)
         if sp < min_sp:
             continue
-        chars = sum(han_count(u.get('text')) for u in utts
-                    if _overlap(w0, w1, float(u.get('start_s') or 0), float(u.get('end_s') or 0)) > 0)
+        # 按重叠时长把句子里的汉字「摊」到窗里：一句话跨两个 30 s 窗时，
+        # 早先的写法只要沾边就把整句字数记进两个窗，字数是凭空翻倍的
+        # （实测 2h50m 课堂录音被抬到 345 字/分，p90 到 462 字/分，明显不是人话速度）。
+        chars = 0.0
+        for u in utts:
+            a0 = float(u.get('start_s') or 0)
+            a1 = float(u.get('end_s') or 0)
+            ov = _overlap(w0, w1, a0, a1)
+            if ov <= 0:
+                continue
+            span = a1 - a0
+            n = han_count(u.get('text'))
+            chars += n * (1.0 if span <= 0 else min(1.0, ov / span))
         if chars <= 0:
             continue
         rows.append({'window': i, 'start_s': w0, 'end_s': w1, 'speech_s': round(sp, 2),
-                     'chars': chars, 'r': round(60.0 * chars / sp, 2),
+                     'chars': round(chars, 1), 'r': round(60.0 * chars / sp, 2),
                      "r'": round(60.0 * chars / (w1 - w0), 2)})
     if not rows:
         return None, '无有效窗（净发音不足或无实读字数）'
@@ -396,7 +411,8 @@ def calc_audio_a(sid, ind):
 def calc_audio_b6(sid, ind):
     utts = transcript_utterances(sid)
     if not utts:
-        return None, '缺少带说话人角色的转写'
+        return None, ('缺少带说话人角色的转写：云端 ASR 未接入，'
+                      '或导入的转写没有 [师]/[生] 标记')
     cov = transcript_coverage(sid)
     if not cov['enough']:
         return None, ('转写只覆盖 %.0f%% 的时长（%.0fs / %.0fs），不足以计算师生话语比'
@@ -450,7 +466,7 @@ def calc_audio_b6(sid, ind):
 def calc_audio_b4_diag(sid, ind):
     utts = [u for u in transcript_utterances(sid) if u.get('speaker_role') == 'teacher']
     if not utts:
-        return None, '缺少教师转写'
+        return None, '缺少教师转写：转写未获得（云端 ASR 未接入，或未导入转写）'
     n = sum(han_count(u.get('text')) for u in utts)
     rep = 0
     for u in utts:
@@ -467,7 +483,8 @@ def calc_audio_b4_diag(sid, ind):
 def calc_video_c1(sid, ind):
     utts = transcript_utterances(sid)
     if not utts:
-        return None, '缺少带说话人角色的转写'
+        return None, ('缺少带说话人角色的转写：云端 ASR 未接入，'
+                      '或导入的转写没有 [师]/[生] 标记')
     tt = sum(float(u['end_s']) - float(u['start_s']) for u in utts if u.get('speaker_role') == 'teacher')
     ts = sum(float(u['end_s']) - float(u['start_s']) for u in utts if u.get('speaker_role') == 'student')
     R = round(tt / ts, 3) if ts > 0 else None
@@ -532,6 +549,16 @@ AUTO = {
     ('audio', 'B6'): calc_audio_b6,
     ('audio', 'B4'): calc_audio_b4_diag,
     ('video', 'C1'): calc_video_c1,
+}
+
+# 这些变量只能由系统算出，不给人工填写：界面把它们画成只读值块。
+# 判据不是「有没有自动取数器」，而是「这个量是不是由上游数据唯一决定」——
+# B2 的 F0 参照、B4 的妨碍事件频率也只是系统算的，但它们不进 values（不计分），
+# 所以不在这里；A 的 U/V 由 a_j、c_jk 汇总，F 是人按互斥时段录的，故只锁 U、V。
+AUTO_VARS = {
+    ('audio', 'A'): ('U', 'V'),
+    ('audio', 'B1'): ('x',),
+    ('audio', 'B6'): ('x',),
 }
 
 
