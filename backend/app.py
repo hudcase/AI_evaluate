@@ -372,6 +372,105 @@ def sess_transcript(req, p):
     return ok(res)
 
 
+@route('GET', '/api/channels')
+def channels_get(req, p):
+    """三路能力现在走本地还是云端，以及两条路各自能不能用。
+
+    前端「能力矩阵」页的切换按钮读这个接口；它同时给出「本地缺什么」，
+    所以切到本地之前就能看出切过去会不会报错。
+    """
+    from services import channels as ch
+    return ok(ch.status())
+
+
+@route('POST', '/api/channels')
+def channels_set(req, p):
+    body = req.json
+    module = (body.get('module') or '').strip()
+    channel = (body.get('channel') or '').strip().lower()
+    from services import channels as ch
+    if module not in ch.MODULES:
+        raise bad_request('module 只能是 %s' % ' / '.join(ch.MODULES))
+    if channel not in ('local', 'cloud'):
+        raise bad_request('channel 只能是 local 或 cloud')
+    try:
+        ch.set_channel(module, channel, config.AUDIT_ACTOR)
+    except ValueError as exc:
+        raise bad_request(str(exc))
+    row = next((i for i in ch.status()['items'] if i['module'] == module), {})
+    return ok({'module': module, 'channel': channel, 'row': row,
+               'note': '已切换；此后新建的任务按新通道执行，已登记未发送的任务也跟着走'})
+
+
+@route('GET', '/api/sessions/{sid}/slides')
+def sess_slides(req, p):
+    """课件文字：文本层抽到哪、还缺哪几页、上次识别结果。
+
+    这里不构造载荷、不发请求——只回答「现在有什么、还差什么、上次跑成什么样」。
+    真正发请求仍然只有 `POST /api/cloud/tasks/{tid}/send` 一个出口。
+    """
+    from services import cloud as cs
+    from services import cloud_ocr as co
+    sid = p['sid']
+    if not repo.get('Session', sid):
+        raise not_found('场次不存在')
+    try:
+        pl = co.plan(sid)
+    except Exception as exc:
+        pl = {'assets': [], 'error': str(exc)}
+    assets = []
+    for a in pl.get('assets') or []:
+        try:
+            doc = co.load_text({'asset_code': a['asset_code']})
+        except Exception:
+            doc = {}
+        pages = doc.get('pages') or []
+        assets.append(dict(a, samples=[{'page': pg.get('page'), 'source': pg.get('source'),
+                                        'chars': pg.get('chars'),
+                                        'preview': (pg.get('text') or '')[:180]}
+                                       for pg in pages[:6]]))
+    done = [t for t in cs.list_tasks(sid, 'ocr') if t.get('state') == '已回填']
+    t = done[0] if done else None
+    body = ((t or {}).get('result') or {}).get('body') or {}
+    task = None
+    if t:
+        task = {'id': t.get('id'), 'state': t.get('state'), 'created_at': t.get('created_at'),
+                'provider': body.get('provider'), 'model': body.get('model'),
+                'pages_requested': body.get('pages_requested'), 'pages_ocr': body.get('pages_ocr'),
+                'chars': body.get('chars'), 'elapsed_s': body.get('elapsed_s'),
+                'usage': body.get('usage'), 'read_ref': body.get('read_ref')}
+    return ok({'plan': pl, 'assets': assets, 'task': task})
+
+
+@route('GET', '/api/sessions/{sid}/retrieval')
+def sess_retrieval(req, p):
+    """检查点召回：最近一次 embedding 任务的结果 + 这次要送多少。
+
+    召回结果**只读**：它存在任务 JSON 里，不写 InputValue、不改 c_jk。
+    这个接口把「跑过的结果」和「再跑一次的成本」一起给前端，省得人来回翻任务页。
+    """
+    from services import cloud as cs
+    from services import cloud_embedding as ce
+    sid = p['sid']
+    if not repo.get('Session', sid):
+        raise not_found('场次不存在')
+    done = [t for t in cs.list_tasks(sid, 'embedding') if t.get('state') == '已回填']
+    t = done[0] if done else None
+    body = ((t or {}).get('result') or {}).get('body') or {}
+    try:
+        pl = ce.plan(sid)
+    except Exception as exc:
+        pl = {'error': str(exc)}
+    task = None
+    if t:
+        task = {'id': t.get('id'), 'state': t.get('state'), 'created_at': t.get('created_at'),
+                'model': body.get('model'), 'provider': body.get('provider'),
+                'blocks': body.get('blocks'), 'truncated': body.get('truncated'),
+                'elapsed_s': body.get('elapsed_s'), 'usage': body.get('usage'),
+                'note': body.get('note')}
+    return ok({'plan': pl, 'task': task, 'candidates': body.get('candidates') or []})
+
+
 @route('GET', '/api/sessions/{sid}/manifest')
 def sess_manifest(req, p):
     return ok(ingest.manifest(p['sid'], config.AUDIT_ACTOR))

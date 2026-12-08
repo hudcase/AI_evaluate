@@ -112,6 +112,8 @@ code, .mono { font-family: "Cascadia Mono", Consolas, "Courier New", monospace; 
 .small { font-size: 12.5px; }
 .tiny { font-size: 11.5px; }
 .mt { margin-top: 14px; }
+/* 表格单元格里的紧凑间距：14px 会把行高撑起来，几行的表就散成一片 */
+.mt4 { margin-top: 4px; }
 .mb { margin-bottom: 14px; }
 
 button, .btn {
@@ -344,3 +346,20 @@ button.copy-tex { align-self: flex-end; }
 .db-table table { min-width: 780px; }
 .db-table th, .db-table td { white-space: nowrap; }
 .db-table thead th { position: sticky; top: 0; z-index: 1; background: #fff; }
+
+/* 通道切换（能力矩阵）：本机 / 云端 二选一。
+   这不是"设置开关"而是一对单选——两边结果口径相同，只是数据出不出本机。 */
+.seg {
+  display: inline-flex; border: 1px solid var(--line); border-radius: 8px;
+  overflow: hidden; background: #fff;
+}
+.seg button {
+  border: 0; background: transparent; padding: 3px 9px; font-size: 12px;
+  color: var(--ink-2); cursor: pointer; line-height: 1.6;
+  /* 表格里这列只有几十像素时，「本机」会被拆成上下两个字——按钮自带最小宽度 */
+  white-space: nowrap;
+}
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button:hover:not(.on):not(:disabled) { background: var(--line-2); }
+.seg button.on { background: var(--brand); color: #fff; }
+.seg button:disabled { color: #b6bfcc; cursor: not-allowed; }

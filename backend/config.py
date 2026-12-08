@@ -132,6 +132,38 @@ ASR_WHOLE = (_cfg('ONTO_ASR_WHOLE', 'asr_whole') or 'auto').strip().lower()
 ASR_WHOLE_MAX_S = float(_cfg('ONTO_ASR_WHOLE_MAX_S', 'asr_whole_max_s') or '43200')   # 12 h
 ASR_WHOLE_MAX_MB = float(_cfg('ONTO_ASR_WHOLE_MAX_MB', 'asr_whole_max_mb') or '2048')  # 2 GB
 
+# ---- 上云：检查点召回（services/cloud_embedding.py 读这些）----
+# 只送文本、只送已核对的转写；BGE-M3 可以自建 OpenAI 兼容端点（CPU 可跑），不必上云。
+# provider 留空按 base 猜：地址里有 dashscope/aliyuncs 判 dashscope，否则按 OpenAI 兼容端点。
+EMBED_PROVIDER = (_cfg('ONTO_EMBED_PROVIDER', 'embed_provider') or '').strip().lower()
+EMBED_BASE = (_cfg('ONTO_EMBED_BASE', 'embed_base') or '').strip()      # 留空沿用 CLOUD_BASE
+EMBED_KEY = (_cfg('ONTO_EMBED_KEY', 'embed_key') or '').strip()        # 留空沿用 CLOUD_KEY
+EMBED_MODEL = (_cfg('ONTO_EMBED_MODEL', 'embed_model') or '').strip()  # 空则 dashscope=v3 / 其它=BAAI/bge-m3
+EMBED_DIM = int(_cfg('ONTO_EMBED_DIM', 'embed_dim') or '1024')
+EMBED_BATCH = int(_cfg('ONTO_EMBED_BATCH', 'embed_batch') or '0')      # 0=按后端默认（dashscope 10 / 其它 16）
+EMBED_TOPK = int(_cfg('ONTO_EMBED_TOPK', 'embed_topk') or '5')
+# 教师话语块上限：超过就均匀抽样（不是砍尾巴，否则只覆盖课堂前半段）
+EMBED_MAX_TEXTS = int(_cfg('ONTO_EMBED_MAX_TEXTS', 'embed_max_texts') or '1200')
+
+# ---- 上云：课件文字识别（services/cloud_ocr.py 读这些）----
+# 只有「抽不到文本层的页」才上云：文本层本地抽，OCR 按页补。
+OCR_PROVIDER = (_cfg('ONTO_OCR_PROVIDER', 'ocr_provider') or 'dashscope').strip().lower()
+OCR_BASE = (_cfg('ONTO_OCR_BASE', 'ocr_base') or '').strip()      # 留空沿用 CLOUD_BASE
+OCR_KEY = (_cfg('ONTO_OCR_KEY', 'ocr_key') or '').strip()        # 留空沿用 CLOUD_KEY
+OCR_MODEL = (_cfg('ONTO_OCR_MODEL', 'ocr_model') or 'qwen-vl-ocr').strip()
+# 兜底模型：qwen-vl-ocr 对「截图型」页面只给坐标框、不给字（实测稳定复现），
+# 这种页改用通用视觉模型直出纯文本。留空或 off 则不兜底，失败页留到下一次。
+OCR_FALLBACK_MODEL = (_cfg('ONTO_OCR_FALLBACK_MODEL', 'ocr_fallback_model') or 'qwen3-vl-plus').strip()
+OCR_MAX_PAGES = int(_cfg('ONTO_OCR_MAX_PAGES', 'ocr_max_pages') or '60')   # 单任务页数上限
+OCR_SCALE = float(_cfg('ONTO_OCR_SCALE', 'ocr_scale') or '2.0')          # 渲染倍率（A4 → 1684×948）
+OCR_TIMEOUT = float(_cfg('ONTO_OCR_TIMEOUT', 'ocr_timeout') or '120')    # 单页超时
+
+# ---- 本地模型：能算在本地的一律给本地路线（services/local_*.py）----
+# 通道选择存在 conf/channels.local.json（services/channels.py）；这里只给本地实现自己的参数。
+# 转写没有本地实现（本机不提供 ASR 推理），因此不再有 LOCAL_ASR_* 与说话人分离阈值。
+# 本地 OCR（RapidOCR / PP-OCR 的 onnx 版，随 vendor 走）
+LOCAL_OCR_MAX_PAGES = int(_cfg('ONTO_LOCAL_OCR_MAX_PAGES', 'local_ocr_max_pages') or '60')
+
 # ---- 上传 ----
 MAX_UPLOAD_MB = int(os.environ.get('ONTO_MAX_UPLOAD_MB', '2048'))
 UPLOAD_EXTS = {

@@ -74,13 +74,15 @@ def extract(src, dst_wav, sr=TARGET_SR, start=None, dur=None):
     if dur is not None:
         cmd += ['-t', str(dur)]
     cmd += ['-i', src, '-vn', '-ac', '1', '-ar', str(sr), '-acodec', 'pcm_s16le', dst_wav]
-    p = subprocess.run(cmd, capture_output=True)
+    p = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         # stderr 可能是空的（ffmpeg 起不来时就是空），所以 rc 一定要报出来：
         # rc=2 是参数/输入问题，负数或 0xc0000135 一类是加载失败，排查路径完全不同。
         err = p.stderr.decode('utf-8', 'replace')[:300].strip()
-        raise RuntimeError('ffmpeg 抽取音频失败（rc=%s%s）：%s'
-                           % (p.returncode, '，无 stderr' if not err else '', err))
+        # 排查 rc=5（Windows 的「拒绝访问」）时最需要知道的是：到底在哪个目录、拿哪个路径跑。
+        raise RuntimeError('ffmpeg 抽取音频失败（rc=%s%s）：%s｜cwd=%s｜src=%s｜dst=%s｜exe=%s'
+                           % (p.returncode, '，无 stderr' if not err else '', err,
+                              os.getcwd(), src, dst_wav, exe))
     return dst_wav
 
 

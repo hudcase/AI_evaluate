@@ -896,6 +896,73 @@ function checkpointModal(sid, oid, ocode) {
   ]);
 }
 
+// 检查点召回：把「最像这个判据的教师原话」按时码排出来，供人判 c_jk。
+// 明确写死一句「不写分」：余弦是排序手段，不是覆盖判定。
+function _clock(s) {
+  const t = Math.max(0, Math.round(Number(s) || 0));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
+}
+
+async function fillRetrieval(sid) {
+  const el = document.getElementById('retrieval-A');
+  if (!el) return;
+  let r;
+  try {
+    r = await api.retrieval(sid);
+  } catch (e) {
+    el.innerHTML = `<div class="tiny muted">召回状态读取失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const pl = r.plan || {};
+  const localEmb = pl.channel === 'local';
+  const head = `<div class="row"><b class="small">检查点召回候选</b>
+    <span class="tiny muted">${pl.checkpoints || 0} 个检查点 × ${pl.blocks || 0} 个教师话语块
+      ${pl.truncated ? '（已按上限均匀抽样）' : ''} · ${esc(pl.provider || '')} / ${esc(pl.model || '')}
+      ${localEmb ? '（本机算，话轮不出机）' : ''}</span>
+    <span class="spacer"></span>
+    <button class="mini" id="btn-run-emb">跑召回</button></div>`;
+  if (!r.task) {
+    el.innerHTML = head + `<div class="tiny muted mt">还没跑过。召回只读<strong>已核对</strong>转写，
+      结果只作人物判读的候选，不写分、不改等级。</div>`;
+  } else {
+    const t = r.task;
+    const list = (r.candidates || []).map((c) => `<details class="mt"><summary class="small">
+        <b>${esc(c.objective)}</b> / ${esc(c.checkpoint)}
+        ${c.objective_approved ? '' : badge('目标未批准', 'warn')}
+        <span class="tiny muted">${esc((c.criterion || '').slice(0, 42))}</span></summary>
+        ${(c.top || []).map((x) => `<div class="tiny" style="display:flex;gap:8px;margin-top:3px">
+          <span class="mono" style="width:84px;color:var(--ink-3)">${_clock(x.t0)}–${_clock(x.t1)}</span>
+          <span class="mono" style="width:42px;text-align:right">${num(x.score, 3)}</span>
+          <span style="flex:1">${esc(x.text)}</span></div>`).join('')}</details>`).join('');
+    el.innerHTML = head + `<div class="tiny muted mt">任务 ${esc(t.id)} · ${esc(t.created_at)} ·
+      ${esc(t.blocks)} 块 · tokens ${esc((t.usage || {}).total_tokens ?? '—')} · ${esc(t.elapsed_s)} s</div>`
+      + list + `<div class="tiny muted mt">余弦只用于排序：c_jk 仍由人对着时码判读，本结果不写分、不动等级
+        （A 的 V 由你录入的 c_jk 汇总）。</div>`;
+  }
+  const btn = document.getElementById('btn-run-emb');
+  if (btn) btn.onclick = async () => {
+    if (!confirm(localEmb
+      ? `将在本机用 ${pl.model} 处理 ${pl.texts || '若干'} 条文本（已核对转写的教师话轮 + 检查点判据）。\n`
+        + '纯 Python、确定性、零点几秒；不联网、不花钱。它算的是词面相似度，不是语义——\n'
+        + '只当粗筛，同义改写会漏，最终 c_jk 仍由你对着时码判。继续？'
+      : `将把 ${pl.texts || '若干'} 条文本（已核对转写的教师话轮 + 检查点判据）送到 `
+        + `${pl.provider} / ${pl.model}。\n这不含音频、不含原片；按量计费约 0.1 元。继续？`)) return;
+    btn.disabled = true;
+    btn.textContent = '召回中…';
+    try {
+      const task = await api.cloudCreate({ session_id: sid, module: 'embedding', domain: 'audio' });
+      await api.cloudSend(task.id);
+      toast('召回完成');
+      fillRetrieval(sid);
+    } catch (e) {
+      toast(e.message, true);
+      btn.disabled = false;
+      btn.textContent = '跑召回';
+    }
+  };
+}
+
 async function tabInputs(body, sid) {
   const domain = APP.domain;
   const [ready, saved] = await Promise.all([api.readiness(sid, domain), api.inputs(sid, null, domain)]);
@@ -953,6 +1020,7 @@ async function tabInputs(body, sid) {
       ${missingMain.length ? `<div class="tiny muted mt">缺：${missingMain.join('、')}</div>` : ''}
       ${missingGrade.length ? `<div class="tiny muted mt">待判等级 ${missingGrade.length} 项（见上方折叠块）</div>` : ''}
       ${gateBoxes ? `<details class="mt"><summary class="tiny muted">门禁条件（勾选表示已确认触发）</summary>${gateBoxes}</details>` : ''}
+      ${(domain === 'audio' && ind.code === 'A') ? '<div id="retrieval-A" class="mt"></div>' : ''}
       ${hasManual ? `<div class="row mt"><button class="mini" data-save="${ind.code}">保存</button></div>`
         : '<div class="tiny muted mt">该项没有人工输入项：数值由评价时自动取数（要改请改转写或上游等级）。</div>'}
     </div>`;
@@ -978,6 +1046,7 @@ async function tabInputs(body, sid) {
     </div></div>
     <div class="grid g2">${cards}</div>`;
 
+  if (domain === 'audio') fillRetrieval(sid);
   document.getElementById('d-video').onclick = () => { APP.domain = 'video'; tabInputs(body, sid); };
   document.getElementById('d-audio').onclick = () => { APP.domain = 'audio'; tabInputs(body, sid); };
 
@@ -1102,6 +1171,93 @@ async function tabResults(body, sid) {
   });
 }
 
+// 课件文字：文本层抽到哪、还缺哪几页、上次识别成什么样。
+// 边界写在面板里：识别补的是「课件原话」，不是念读度；A5 的 D 仍要人按互斥时段标。
+async function fillSlides(sid, log) {
+  const el = document.getElementById('slides-box');
+  if (!el) return;
+  let r;
+  try {
+    r = await api.slides(sid);
+  } catch (e) {
+    el.innerHTML = `<div class="tiny muted">课件状态读取失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const as = r.assets || [];
+  if (!as.length) {
+    el.innerHTML = `<div class="small muted">该场次没有课件资产：把 PPT/PDF 传到「资产」页，
+      跑预处理（probe + slides）就能抽文本层——这一步不联网。</div>`;
+    return;
+  }
+  const rows = as.map((a) => {
+    const pend = a.pending_pages || [];
+    return `<div class="mb">
+      <div class="row"><b class="small">${esc(a.asset_code)}</b>
+        <span class="tiny muted">${esc(a.format || '')} · ${esc(a.pages_total || '?')} 页 ·
+          文本层 ${esc(a.text_pages ?? 0)} 页 / ${esc(a.text_chars ?? 0)} 字
+          ${pend.length
+            ? `· 待识别 ${pend.length} 页（${pend.slice(0, 8).map((x) => 'p' + x).join('、')}${pend.length > 8 ? '…' : ''}）`
+            : (a.ocr_pages || []).length
+              ? `· 全部有字（${esc(a.text_pages ?? 0)} 页文本层 + ${(a.ocr_pages || []).length} 页 OCR）`
+              : '· 全部有文本层'}</span>
+        ${pend.length ? badge('需 OCR', 'warn') : badge('无需上云', 'ok')}</div>
+      ${(a.samples || []).length ? `<details class="mt"><summary class="tiny muted">前几页文本预览</summary>
+        <div class="mt">${a.samples.map((p) => `<div class="tiny" style="margin-top:4px">
+          <span class="mono" style="color:var(--ink-3)">p${esc(p.page)}</span>
+          ${badge(p.source === 'ocr' ? 'OCR' : p.source === 'text' ? '文本层' : '无字',
+                  p.source === 'ocr' ? 'warn' : p.source === 'text' ? 'gray' : 'bad')}
+          ${esc(p.preview || '（空）')}</div>`).join('')}</div></details>` : ''}
+    </div>`;
+  }).join('<div class="hr"></div>');
+  const pl = r.plan || {};
+  const t = r.task;
+  const localOcr = pl.channel === 'local';
+  const head = `<div class="row"><span class="tiny muted">待识别共 ${esc(pl.pending_pages ?? 0)} 页 ·
+      单任务上限 ${esc(pl.budget ?? 60)} 页 · ${esc(pl.provider || '')} / ${esc(pl.model || '')}
+      ${localOcr ? '（本机识别，页面图不出机）' : ''}</span>
+    <span class="spacer"></span>
+    <button class="mini" id="btn-run-ocr" ${pl.pending_pages ? '' : 'disabled'}>识别缺字页</button></div>`;
+  // 累计页数按课件页算（几次任务加起来），任务行只报「这一次」——
+  // 只显示最后一次，会让人以为两页课件只识别了一页。
+  const ocrAll = as.reduce((n, a) => n + (a.ocr_pages || []).length, 0);
+  const ocrPages = as.reduce((list, a) => list.concat((a.ocr_pages || []).map((x) => a.asset_code + ' p' + x)), []);
+  const cum = ocrAll
+    ? `<div class="tiny muted mt">OCR 累计 ${ocrAll} 页${ocrPages.length <= 8 ? '（' + esc(ocrPages.join('、')) + '）' : ''}</div>`
+    : '';
+  const last = t
+    ? cum + `<div class="tiny muted">上次任务：${esc(t.id)} · ${esc(t.created_at || '')} ·
+        ${esc(t.pages_ocr ?? '—')}/${esc(t.pages_requested ?? '—')} 页 · ${esc(t.chars ?? '—')} 字 ·
+        ${esc(t.elapsed_s ?? '—')} s · tokens ${esc((t.usage || {}).total_tokens ?? '—')}
+        ${t.read_ref && t.read_ref.ratio != null
+          ? ` · 与讲解重合 ${Math.round(t.read_ref.ratio * 100)}%`
+          : t.read_ref && t.read_ref.low_confidence ? ' · 与讲解重合：语料不匹配，不计' : ''}</div>`
+    : cum + '<div class="tiny muted mt">还没识别过。文本层已抽到的页不会重复送云。</div>';
+  el.innerHTML = head + rows + last;
+  const btn = document.getElementById('btn-run-ocr');
+  if (btn && !btn.disabled) {
+    btn.onclick = async () => {
+      if (!confirm(localOcr
+        ? `将用本机 ${pl.model} 识别 ${pl.will_send} 页缺字页（CPU，约 2–3 秒/页）。\n`
+          + '页面图与原件都不出本机，不产生费用。有文本层的页不重复识别。继续？'
+        : `将把 ${pl.will_send} 页缺字页的渲染图送到 ${pl.provider} / ${pl.model}`
+          + `（按页计费，单页约 2.5k tokens）。\n有文本层的页不发，原 PDF 不出机。继续？`)) return;
+      btn.disabled = true;
+      btn.textContent = '识别中…';
+      try {
+        const task = await api.cloudCreate({ session_id: sid, module: 'ocr', domain: 'video' });
+        await api.cloudSend(task.id);
+        toast('识别完成');
+        fillSlides(sid, log);
+      } catch (e) {
+        toast(e.message, true);
+        if (log) log.innerHTML = `<div class="axiom warn">${esc(e.message)}</div>`;
+        btn.disabled = false;
+        btn.textContent = '识别缺字页';
+      }
+    };
+  }
+}
+
 async function tabManifest(body, sid) {
   const [m, cs] = await Promise.all([api.manifest(sid), api.cloudStatus()]);
   const tasks = await api.cloudTasks(sid);
@@ -1122,9 +1278,16 @@ async function tabManifest(body, sid) {
       ${cs.configured ? badge('已配置：' + (cs.provider || '云端'), 'ok') : badge('未配置云端地址', 'warn')}</div>
       <div class="panel-b">
         <div class="small muted">${esc(cs.reason || '已配置云端，可提交任务。')}</div>
-        <div class="tiny muted mt">发送器现状：只有「课堂语音转写」接了 Paraformer
-          （${esc((cs.sender || {}).provider || '—')}，${esc(U.asrMode(cs.sender || {}))}）；
-          其余模块仍是登记态，不发请求。</div>
+        <div class="tiny muted mt">通道：${['embedding', 'ocr'].map((k) => {
+    const c = (cs.channels || {})[k] || {};
+    return `${esc(k)} <b>${c.channel === 'local' ? '本机' : '云端'}</b>`;
+  }).join(' · ')} · asr <b>云端</b>（本机不提供转写，见能力矩阵）</div>
+        <div class="tiny muted mt">发送器现状：转写（Paraformer，${U.asrMode(cs.sender || {})}）、
+          检查点召回（${esc(((cs.channels || {}).embedding || {}).channel === 'local'
+            ? '本机词面召回' : ((cs.senders || {}).embedding || {}).model || '—')}）、
+          课件文字（${esc(((cs.channels || {}).ocr || {}).channel === 'local'
+            ? '本机 RapidOCR' : (((cs.senders || {}).ocr || {}).model || '—') + '，只送缺字页')}）；
+          姿态/学生状态/活动分类/话语评分仍是登记态，不发请求。</div>
         <div class="row mt">
           ${cs.modules.map((mo) => `<button class="mini" data-cloud="${esc(mo.code)}"
             title="${esc(mo.why_cloud)}">提交「${esc(mo.name)}」</button>`).join('')}
@@ -1137,12 +1300,16 @@ async function tabManifest(body, sid) {
             <td>${badge(t.state, stateKind(t.state))}</td>
             <td class="num">${(t.payload?.inputs || []).reduce((n, i) => n + (i.artifacts || []).length, 0)}</td>
             <td class="tiny">${esc(t.created_at || '')}</td>
-            <td>${(t.module === 'asr' && (t.state === '待上云' || t.state === '失败'))
-              ? `<button class="mini" data-send="${esc(t.id)}">发送</button> ` : ''}<button class="mini" data-task="${esc(t.id)}">看载荷</button></td></tr>`).join('')}
+            <td>${(['asr', 'embedding', 'ocr'].includes(t.module) && (t.state === '待上云' || t.state === '失败'))
+              ? `<button class="mini" data-send="${esc(t.id)}" data-mod="${esc(t.module)}">${t.module === 'ocr' ? '识别' : t.module === 'embedding' ? '召回' : '发送'}</button> ` : ''}<button class="mini" data-task="${esc(t.id)}">看载荷</button></td></tr>`).join('')}
           </tbody></table>` : '<div class="small muted">这个场次还没有上云任务。</div>'}</div>
         <div class="row mt"><button class="mini" id="btn-cloud-rules">规则与候选模型</button></div>
-      </div></div>`;
+      </div></div>
+    <div class="panel mt"><div class="panel-h"><h2>课件文字</h2>
+      <span class="small muted">文本层本地抽；只有缺字页要识别（走本机还是云端由「能力矩阵」定）；A5 的 D 仍要人按时段标</span></div>
+      <div class="panel-b" id="slides-box"><div class="small muted">读取中…</div></div></div>`;
   const log = document.getElementById('cloud-log');
+  fillSlides(sid, log);
   document.querySelectorAll('[data-cloud]').forEach((b) => {
     b.onclick = async () => {
       const mod = b.dataset.cloud;
@@ -1188,28 +1355,50 @@ async function tabManifest(body, sid) {
   document.querySelectorAll('[data-send]').forEach((b) => {
     b.onclick = async () => {
       const tid = b.dataset.send;
+      const mod = b.dataset.mod;
       b.disabled = true;
-      b.textContent = '识别中…';
-      log.innerHTML = `<div class="axiom">已提交 <b>${esc(tid)}</b>：正在按 5 分钟切片并逐片调用 Paraformer。
-        <div class="small muted">90 分钟音频约 18 片，每片数秒到数十秒；本页可以切走，回来刷新即可看结果。</div></div>`;
+      b.textContent = '进行中…';
+      // 提示按「当前通道」写：本机跑的时候写"切片上传"会让人以为数据出过网
+      const local = ((cs.channels || {})[mod] || {}).channel === 'local';
+      log.innerHTML = mod === 'ocr'
+        ? `<div class="axiom">已提交 <b>${esc(tid)}</b>：${local ? '本机 RapidOCR' : '云端 qwen-vl-ocr'}
+            正在逐页识别缺文本层的页面。
+            <div class="small muted">${local ? '2–3 s/页（CPU），页面图不出本机。' : '单页约 6–7 秒（含渲染与网络），有字的页不发请求。'}
+              本页可以切走，回来刷新即可见。</div></div>`
+        : mod === 'embedding'
+          ? `<div class="axiom">已提交 <b>${esc(tid)}</b>：${local ? '本机词面召回（TF-IDF）' : '正在把教师话轮向量化并算余弦'}
+              ${local ? '正在给每个检查点挑候选句' : '按余弦排序'}。
+              <div class="small muted">${local ? '纯本地确定性计算，不是语义匹配；' : ''}结果只作判读候选，不写库、不出分。</div></div>`
+          : `<div class="axiom">已提交 <b>${esc(tid)}</b>：正在按 5 分钟切片并逐片调用 Paraformer。
+              <div class="small muted">90 分钟音频约 18 片，每片数秒到数十秒；本页可以切走，回来刷新即可看结果。</div></div>`;
       try {
         const t = await api.cloudSend(tid);
         const a = t.applied || {};
-        log.innerHTML = t.state === '已回填'
-          ? `<div class="axiom ok">识别完成：<b>${esc(tid)}</b> → 候选转写 ${esc(a.segments ?? '?')} 句 /
-               ${esc(a.word_count ?? '?')} 字，已挂到 ${esc(a.asset || '')}。
-             <div class="small muted">角色来源 ${esc((a.roles || {}).source || '—')}；时码覆盖
-               ${esc(Math.round(((a.coverage || {}).ratio || 0) * 100))}%。
-               候选不参与计分，请到「证据与复核」核对后才可用。</div>
-             ${(a.warnings || []).map((w) => `<div class="tiny muted">· ${esc(w)}</div>`).join('')}</div>`
-          : `<div class="axiom err">发送失败：${esc(t.error || t.state)}</div>`;
-        toast(t.state === '已回填' ? '识别完成，已生成候选转写' : '识别失败', t.state !== '已回填');
+        log.innerHTML = t.state !== '已回填'
+          ? `<div class="axiom err">发送失败：${esc(t.error || t.state)}</div>`
+          : mod === 'ocr'
+            ? `<div class="axiom ok">识别完成：<b>${esc(tid)}</b> → ${esc(a.pages_ocr ?? '?')}/${esc(a.pages_requested ?? '?')} 页、
+                 ${esc(a.chars ?? '?')} 字，已写回 <span class="mono">slides_text.json</span>。
+               <div class="small muted">失败页 ${esc(a.pages_failed ?? 0)}；课件与讲解的重合度
+                 ${esc(a.read_ref && a.read_ref.ratio != null ? Math.round(a.read_ref.ratio * 100) + '%' : '—')}
+                 （只作参考，不是 D 的取值）。A5 的 D 仍需人按互斥时段标注。</div></div>`
+            : mod === 'embedding'
+              ? `<div class="axiom ok">召回完成：<b>${esc(tid)}</b> → ${esc(a.checkpoints ?? '?')} 个检查点 ×
+                   ${esc(a.candidates ?? '?')} 条候选。
+                 <div class="small muted">${esc(a.note || '')}</div></div>`
+              : `<div class="axiom ok">识别完成：<b>${esc(tid)}</b> → 候选转写 ${esc(a.segments ?? '?')} 句 /
+                   ${esc(a.word_count ?? '?')} 字，已挂到 ${esc(a.asset || '')}。
+                 <div class="small muted">角色来源 ${esc((a.roles || {}).source || '—')}；时码覆盖
+                   ${esc(Math.round(((a.coverage || {}).ratio || 0) * 100))}%。
+                   候选不参与计分，请到「证据与复核」核对后才可用。</div>
+                 ${(a.warnings || []).map((w) => `<div class="tiny muted">· ${esc(w)}</div>`).join('')}</div>`;
+        toast(t.state === '已回填' ? '完成' : '失败', t.state !== '已回填');
         setTimeout(() => tabManifest(body, sid), 900);
       } catch (e) {
         log.innerHTML = `<div class="axiom err">${esc(e.message)}</div>
           ${e.detail && e.detail.state ? `<div class="small muted">任务状态：${esc(e.detail.state)}</div>` : ''}`;
         b.disabled = false;
-        b.textContent = '发送';
+        b.textContent = mod === 'ocr' ? '识别' : mod === 'embedding' ? '召回' : '发送';
       }
     };
   });
@@ -1629,8 +1818,28 @@ function capState(r) {
   if (r.channel === 'none') return badge('不适用', 'gray');
   // 「只登记」不是「待配置」：配了地址也发不出去，这两件事不能合成一个黄标
   if (r.status === 'registered') return badge('只登记 · 无发送器', 'gray');
+  // 状态必须跟着「跑在哪」：切到本机后还写「云端可用」，等于告诉人这轮数据出网了
+  if (r.status === 'local') return badge('本机可用', 'ok');
   if (r.available) return badge(r.channel === 'cloud' ? '云端可用' : '本机可用', 'ok');
   return r.channel === 'cloud' ? badge('云端待配置', 'warn') : badge('本机不可用', 'bad');
+}
+
+// 通道切换：只有三路（转写 / 召回 / 课件文字）本地也有实现，其余没有第二条路。
+// 本地不可用时按钮置灰并说明缺什么——不能让人点了才发现跑不起来。
+// 「这一路现在用什么实现」由右侧「提供方」列报（随通道变），这里只放按钮与
+// 出不出本机的判断——两处都写型号会在窄列里折成三行，谁都读不顺。
+function capRoute(r) {
+  if (!r.routable) {
+    return badge((CHANNEL_LABEL[r.channel] || [r.channel, 'gray'])[0],
+                 (CHANNEL_LABEL[r.channel] || [0, 'gray'])[1]);
+  }
+  const la = (r.route_local || {}).available;
+  return `<div class="seg" data-mod="${esc(r.code)}">
+      <button data-route="local" class="${r.route === 'local' ? 'on' : ''}"
+        ${la ? '' : 'disabled title="本机缺件：' + esc(((r.route_local || {}).missing || []).join('、')) + '"'}>本机</button>
+      <button data-route="cloud" class="${r.route === 'cloud' ? 'on' : ''}">云端</button>
+    </div>
+    <div class="mt4">${r.route === 'local' ? badge('不出本机', 'ok') : badge('派生数据出本机', 'warn')}</div>`;
 }
 
 async function viewCapabilities() {
@@ -1641,21 +1850,42 @@ async function viewCapabilities() {
       <h1>能力矩阵</h1>
       <div class="row">
         ${badge(`可用 ${su.available}/${su.total}`, 'info')}
-        ${badge(`本机 ${su.local_available}/${su.local_total}`, 'gray')}
+        ${badge(`本机预处理 ${su.local_available}/${su.local_total}`, 'gray')}
+        ${(su.route_local || 0) ? badge(`${su.route_local} 路走本机`, 'ok') : ''}
         ${badge(`云端可发 ${su.cloud_available}/${su.cloud_total}`, 'gray')}
-        ${su.sender_ready ? badge('asr 发送器已就绪', 'ok') : badge('asr 发送器待配置', 'warn')}
+        ${badge(`发送器 ${su.sender_ready || 0}/${su.sender_total || 0} 已就绪`,
+          (su.sender_ready || 0) === (su.sender_total || 0) && su.sender_total ? 'ok' : 'warn')}
         ${(su.cloud_registered || 0) ? badge(`${su.cloud_registered} 项只登记 · 点发送 400`, 'gray') : ''}
         ${su.cloud_configured ? badge('云端已配置', 'ok') : badge('云端未配置 · 任务只登记不发请求', 'warn')}
       </div>
     </div></div>
     <div class="panel"><div class="panel-b tight">${table([
     { title: '能力', render: (r) => `<b>${esc(r.name)}</b><div class="tiny mono muted">${esc(r.code)}</div>` },
-    { title: '通道', render: (r) => badge((CHANNEL_LABEL[r.channel] || [r.channel, 'gray'])[0], (CHANNEL_LABEL[r.channel] || [0, 'gray'])[1]) },
+    { title: '跑在哪', render: capRoute },
     { title: '状态', render: capState },
     { title: '提供方', render: (r) => `<span class="small">${esc(r.provider || '—')}</span>` },
     { title: '影响指标', render: (r) => (r.affects || []).map((x) => `<span class="chip tiny">${esc(x)}</span>`).join(' ') },
     { title: '接入方式', render: (r) => `<span class="small">${esc(r.reason || '')}${r.fix ? `<div class="tiny muted">接入：${esc(r.fix)}</div>` : ''}</span>` },
   ], m.items)}</div></div>`;
+  document.querySelectorAll('.seg[data-mod]').forEach((seg) => {
+    seg.querySelectorAll('button[data-route]').forEach((b) => {
+      b.onclick = async () => {
+        if (b.disabled || b.classList.contains('on')) return;
+        const mod = seg.dataset.mod;
+        const to = b.dataset.route;
+        b.disabled = true;
+        try {
+          const r = await api.setChannel(mod, to);
+          toast(`${mod} 已切到${to === 'local' ? '本机' : '云端'}`, false);
+          if (r && r.note) console.info(r.note);
+          viewCapabilities();
+        } catch (e) {
+          toast(e.message, true);
+          b.disabled = false;
+        }
+      };
+    });
+  });
 }
 
 // ---------------- 数据建档 ----------------

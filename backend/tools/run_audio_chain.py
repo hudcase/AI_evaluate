@@ -125,7 +125,8 @@ def main():
     ap.add_argument('--asr', choices=['mock', 'none', 'cloud', 'selfhost'], default='mock',
                     help='mock=用台词顶替模型（只验通路）；none=不接模型，缺测照实呈现；'
                          'cloud=真发 DashScope paraformer-v2（读 ONTO_CLOUD_KEY）；'
-                         'selfhost=连本机 funasr 兼容服务（tools/local_asr_server.py）')
+                         'selfhost=连自备的 funasr 兼容服务（ONTO_CLOUD_BASE 指向它；'
+                         '本包不再内置本机转写引擎）')
     ap.add_argument('--keep', action='store_true')
     a = ap.parse_args()
 
@@ -143,7 +144,10 @@ def main():
         return 2
 
     env = dict(os.environ)
-    env.update({'ONTO_PORT': str(APP_PORT), 'ONTO_MYSQL_DB': a.db})
+    env.update({'ONTO_PORT': str(APP_PORT), 'ONTO_MYSQL_DB': a.db,
+                # 链路演练固定走云端：本机若把通道切成 local，演练就变成了本机跑，
+                # 与「验证云发送器」的目的不符
+                'ONTO_CHANNELS_CONF': os.path.join(HERE, 'no-channels.json')})
     mock = None
     if a.asr == 'cloud':
         # 真云：Key 来自环境变量或 conf/cloud.local.json（不打印、不落盘）
@@ -172,7 +176,8 @@ def main():
         base = (env.get('ONTO_CLOUD_BASE') or 'http://127.0.0.1:8801').strip()
         ok, _ = call('GET', '/health', port=int(base.rsplit(':', 1)[-1]))
         if not ok:
-            print('自建 ASR 没起来（%s/health 不通）：先跑 backend/tools/local_asr_server.py' % base)
+            print('自建 ASR 没起来（%s/health 不通）：先把 funasr 兼容服务起在 8801，'
+                  '或用 ONTO_CLOUD_BASE 指向它' % base)
             return 2
         # 切片送：313 MB 整段进 multipart 会把内存与超时一起顶爆（实测卡死），
         # 而片与片的说话人标签由服务端锚点对齐，所以切片不影响角色一致性。

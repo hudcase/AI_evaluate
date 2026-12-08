@@ -73,7 +73,7 @@ def extract(src, out_dir, interval_s=30, limit=None, prefix='f'):
            '-vf', 'fps=%s' % ('%.6f' % fps), '-q:v', '3', pattern]
     if limit:
         cmd = cmd[:-1] + ['-frames:v', str(limit)] + cmd[-1:]
-    p = subprocess.run(cmd, capture_output=True)
+    p = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         raise RuntimeError('ffmpeg 抽帧失败：%s' % p.stderr.decode('utf-8', 'replace')[:300])
     files = sorted(f for f in os.listdir(out_dir) if f.startswith(prefix + '_') and f.endswith('.jpg'))
@@ -143,7 +143,7 @@ def roi_crop(src, out_dir, segment_s=30, top_ratio=0.5):
     expr = 'crop=iw:ih*%s:0:0' % top_ratio
     cmd = [exe, '-y', '-hide_banner', '-loglevel', 'error', '-i', src,
            '-vf', 'fps=1/%d,%s' % (int(segment_s), expr), '-q:v', '3', pattern]
-    p = subprocess.run(cmd, capture_output=True)
+    p = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         raise RuntimeError('ROI 裁剪失败：%s' % p.stderr.decode('utf-8', 'replace')[:300])
     files = sorted(f for f in os.listdir(out_dir) if f.startswith('roi_'))

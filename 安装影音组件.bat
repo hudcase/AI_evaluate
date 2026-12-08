@@ -7,7 +7,7 @@ set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
 echo ============================================================
 echo   OntoEval - install media tools
-echo   ffmpeg.exe  +  face detection model (YuNet)
+echo   ffmpeg.exe  +  ffprobe.exe  +  face detection model (YuNet)
 echo   Both are optional: without them, audio extraction / frame
 echo   grabbing / face masking are reported as blocked, nothing else.
 echo ============================================================
