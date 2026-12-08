@@ -11,6 +11,23 @@ vendor/models/
 
 # 本地云端配置（含明文密钥，绝不入库）
 conf/cloud.local.json
+# 通道选择（本机把哪几路切成「本地」），属于这台机器的状态
+conf/channels.local.json
+
+# 本地模型运行时（与 cv2/ffmpeg 同样处理：随机器安装，git 里不放）
+vendor/onnxruntime/
+vendor/rapidocr_onnxruntime/
+vendor/PIL/
+vendor/shapely/
+vendor/shapely.libs/
+vendor/pyclipper/
+vendor/yaml/
+vendor/_yaml/
+vendor/flatbuffers/
+vendor/google/
+vendor/packaging/
+vendor/six.py
+vendor/*.dist-info/
 
 # 派生物、日志、浏览器 profile
 *.log

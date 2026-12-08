@@ -157,9 +157,11 @@ def _run_step(step, asset, d, force):
 
 
 def _doc_step(step, asset, d):
-    """课件（PPT/PDF）与文档的本地处理：只取页数、标题、大小这类可自动得到的量。
+    """课件（PPT/PDF）与文档的本地处理。
 
-    不做 OCR、不做版面分析——那需要外部模型，已在能力矩阵里如实标为不可用。
+    课件分两层：`probe` 只取页数与首页标题；`slides` 再抽**文本层**写 `slides_text.json`
+    （PDF 用 pdfium、PPTX 用 zip+xml，都是本地活）。抽不到文字的页才需要云端 OCR——
+    这一步不联网，联网发生在「上云清单」点发送的时候。
     """
     from services import media
     kind, path = asset.get('kind'), asset.get('path') or ''
@@ -176,6 +178,23 @@ def _doc_step(step, asset, d):
         if step in ('probe', 'slides'):
             with open(os.path.join(d, 'slides.json'), 'w', encoding='utf-8') as f:
                 json.dump(dict(info, size_bytes=size), f, ensure_ascii=False, indent=1)
+        if step == 'slides':
+            # 文本层是 A5 念读判据的原料：抽到了就不必上云，抽不到才把页面渲染后送 OCR。
+            try:
+                from perception import slides as slides_txt
+                ext = slides_txt.extract(path)
+                with open(os.path.join(d, 'slides_text.json'), 'w', encoding='utf-8') as f:
+                    json.dump({k: ext[k] for k in ('format', 'source', 'pages_total', 'text_pages',
+                                                   'image_pages', 'text_chars', 'note', 'pages')},
+                              f, ensure_ascii=False, indent=1)
+                msg += '；文本层 %d/%d 页、%d 字' % (ext['text_pages'], ext['pages_total'] or 0,
+                                                   ext['text_chars'])
+                if ext['image_pages']:
+                    msg += '；%d 页需 OCR（页 %s）' % (
+                        len(ext['image_pages']),
+                        '、'.join(str(x) for x in ext['image_pages'][:8]))
+            except Exception as exc:
+                msg += '；文本层抽取失败：%s' % str(exc)[:160]
     else:
         lines = 0
         try:

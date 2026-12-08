@@ -27,7 +27,7 @@ import time
 import config
 import repo
 from errors import AppError, bad_request, not_found
-from services import ingest
+from services import channels, ingest
 
 TASK_DIR = os.path.join(config.CLOUD_DIR, 'tasks')
 
@@ -70,14 +70,19 @@ MODULES = [
     {
         'code': 'ocr',
         'name': '板书与课件文字识别',
-        'why_cloud': '本地无 OCR 模型；板书时长与关键词覆盖依赖文字识别。',
+        'why_cloud': '课件文本层本地可抽（PDF 字体 / PPTX 的 XML），只有图片型页面、扫描页才需要 OCR 模型；'
+                     '板书要先有人框出 ROI，否则整帧送识别会把学生与桌椅一起读进来。',
         'candidates': [
-            {'name': '通用 OCR 云服务', 'type': '云 API',
-             'note': '只在打码帧/ROI 上做，不上传原始人脸画面'},
+            {'name': 'qwen-vl-ocr（DashScope）', 'type': '云 API',
+             'note': '返回带坐标的逐行文本（x1,y1,x2,y2,angle,text），按行重排；单页约 6.7 s / 2.5k tokens'},
+            {'name': 'PaddleOCR PP-OCRv3', 'type': '开源可私有化',
+             'note': 'Apache 2.0，中文识别强、可本地部署；接口形状不变（仍是 pages[{page,text}]）'},
         ],
-        'accepts': ['frames_masked/*.jpg', 'roi/*.jpg', 'slides.json'],
-        'expected': {'pages': '[{frame, t, text}]'},
-        'lineage': 'OCR 结果是画面派生量，帧采样间隔决定其时间分辨率。',
+        'accepts': ['ocr_pages/*.jpg', 'frames_masked/*.jpg', 'roi/*.jpg', 'slides.json'],
+        'expected': {'pages': '[{page, text, lines, source}]',
+                     'note': '按页回填 slides_text.json；不产生 InputValue、不出分'},
+        'lineage': '文本层与 OCR 是两层来源：文本层是原件自带的字，OCR 是识别出来的字，'
+                   '错字率不同，判读时不能混成一份。',
     },
     {
         'code': 'vision',
@@ -223,6 +228,29 @@ def configured():
     return True
 
 
+def _channels_items():
+    try:
+        return channels.status()['items']
+    except Exception:
+        return []
+
+
+def _embed_info():
+    try:
+        from services import cloud_embedding
+        return cloud_embedding.provider(), cloud_embedding.model()
+    except Exception:
+        return None, None
+
+
+def _ocr_info():
+    try:
+        from services import cloud_ocr
+        return cloud_ocr.provider(), cloud_ocr.model()
+    except Exception:
+        return None, None
+
+
 def status():
     tasks = list_tasks()
     return {
@@ -259,7 +287,25 @@ def status():
                             else '每次 getPolicy 取临时凭证 → 传临时 OSS → 用 oss:// 地址（48 h 有效），'
                                  '不需要自有公网存储；调用要带 X-DashScope-OssResourceResolve: enable'),
             'whole_hard_s': config.ASR_WHOLE_HARD_S,
-            'note': 'asr 任务可发送；ocr / vision / embedding / llm_score 仍只登记，不发请求。',
+            'note': 'asr、embedding、ocr 任务可发送；vision 与 llm_score 仍只登记，不发请求。',
+        },
+        # 两个发送器各自报自己的后端：一个任务只会走其中一条，混成一句看不出走的是哪条
+        # 通道选择：每个能力现在走本地还是云端（切换在「能力矩阵」页）
+        'channels': {i['module']: {'channel': i['channel'],
+                                   'local_available': i['local']['available'],
+                                   'local_model': i['local']['model'],
+                                   'cloud_model': i['cloud']['model']}
+                     for i in _channels_items()},
+        'senders': {
+            'asr': {'implemented': True, 'provider': (config.ASR_PROVIDER or
+                                                      ('dashscope' if any(k in (config.CLOUD_BASE or '').lower()
+                                                                          for k in ('dashscope', 'aliyuncs', 'maas'))
+                                                       else 'funasr')),
+                    'model': config.ASR_MODEL or None},
+            'embedding': {'implemented': True, 'provider': _embed_info()[0], 'model': _embed_info()[1],
+                          'note': '只送文本（已核对转写的教师话轮 + 检查点判据），不送音频'},
+            'ocr': {'implemented': True, 'provider': _ocr_info()[0], 'model': _ocr_info()[1],
+                    'note': '只送缺文本层的页面渲染图；有字的页本地抽，一个请求都不发'},
         },
         'rules': [
             '只上传派生数据（16 kHz wav / 打码帧 / ROI / 转写），原片不出本机；manifest 有 blocked 项时拒绝构造载荷。',
@@ -295,6 +341,41 @@ def _accepted(meta, label):
     return False
 
 
+def _ensure_transcript_json(asset):
+    """把已核对转写导成 `transcript.json`——embedding 载荷里唯一的文本来源。
+
+    每次都重写：转写可能刚核对完，沿用旧缓存等于把上一版文本送出去。
+    只收「已核对 / 已冻结」，候选文本不进载荷（错字会被算成证据）。
+    """
+    rows = []
+    for t in repo.related('MediaAsset', asset['id'], 'hasTranscript'):
+        if t.get('state') not in ('已核对', '已冻结'):
+            continue
+        for u in repo.related('Transcript', t['id'], 'hasUtterance'):
+            text = (u.get('text') or '').strip()
+            if not text:
+                continue
+            rows.append({'t0': round(float(u.get('start_s') or 0), 2),
+                         't1': round(float(u.get('end_s') or 0), 2),
+                         'speaker': u.get('speaker_role') or 'unknown', 'text': text})
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (r['t0'], r['t1']))
+    path = _derived(asset, 'transcript.json')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump({'asset_code': asset.get('asset_code'), 'state': '已核对',
+                   'count': len(rows), 'utterances': rows}, f, ensure_ascii=False)
+    return path
+
+
+def _local_ready(module):
+    try:
+        return channels.local_ready(module)
+    except Exception:
+        return False
+
+
 def build_payload(sid, domain, module, extra=None):
     """构造上云载荷。manifest 不放行就拒绝——不在"缺证据"的情况下把数据送出去。"""
     if module not in MODULE_MAP:
@@ -321,6 +402,21 @@ def build_payload(sid, domain, module, extra=None):
                         'items': [i for i in man.get('items') or [] if i['state'] == 'blocked']})
     meta = MODULE_MAP[module]
     assets = repo.related('Session', sid, 'hasAsset')
+    if module == 'ocr':
+        slides_assets = [a for a in assets if a.get('kind') == 'slides']
+        if not slides_assets:
+            raise AppError('CLOUD_NO_SLIDES',
+                           '该场次没有课件资产：OCR 识别的对象是课件页（PDF/PPTX），'
+                           '纯板书场次要先有人框出 ROI 才谈得上识别', 422)
+        # 缺字的页在这里就渲染好：载荷声明的文件必须和真正发出去的一致
+        from services import cloud_ocr
+        made, _note = cloud_ocr.prepare_pages(sid)
+        ocr_pages = {}
+        for m in made:
+            if not m.get('error'):
+                ocr_pages.setdefault(m['asset_code'], []).append(m)
+    else:
+        slides_assets, ocr_pages = [], {}
     inputs = []
     needs_audio = ('asr', 'llm_score')
     needs_text = ('llm_score', 'embedding')
@@ -332,6 +428,8 @@ def build_payload(sid, domain, module, extra=None):
                 arts.append(_artifact(_derived(a, 'audio16k.wav'), 'audio16k.wav'))
             tr = repo.related('MediaAsset', a['id'], 'hasTranscript')
             if tr and module in needs_text:
+                if module == 'embedding':
+                    _ensure_transcript_json(a)
                 art = _artifact(_derived(a, 'transcript.json'), 'transcript.json')
                 if art:
                     arts.append(art)
@@ -345,10 +443,29 @@ def build_payload(sid, domain, module, extra=None):
             art = _artifact(_derived(a, 'slides.json'), 'slides.json')
             if art:
                 arts.append(art)
+            for pg in ocr_pages.get(a.get('asset_code')) or []:
+                art = _artifact(pg['path'], 'ocr_pages/' + os.path.basename(pg['path']))
+                if art:
+                    arts.append(art)
         inputs.append({'asset_code': a.get('asset_code'), 'asset_id': a['id'],
                        'kind': a.get('kind'), 'role': a.get('role'),
                        'artifacts': [x for x in arts if x and _accepted(meta, x['label'])]})
     total_bytes = sum(x['bytes'] for i in inputs for x in i['artifacts'])
+    extra = dict(extra or {})
+    if module == 'embedding':
+        # 目标端（检查点判据）不在文件里，但也确实要发给模型——写进载荷，
+        # 否则"送出去的文本"只披露了一半。同一份数据也是复核时能回看的凭据。
+        from services import cloud_embedding
+        extra['targets'] = cloud_embedding.targets_payload(sid)
+        extra['topk'] = config.EMBED_TOPK
+        extra['embed_model'] = cloud_embedding.model()
+    if module == 'ocr':
+        from services import cloud_ocr
+        extra['ocr_pages'] = [{'asset_code': code, 'page': m['page']}
+                              for code, ms in ocr_pages.items() for m in ms]
+        extra['ocr_model'] = cloud_ocr.model()
+        extra['ocr_note'] = ('只有文本层缺失的页在列；有字的页用本地文本层，'
+                             '上云的是渲染出来的页面图，不是原件')
     payload = {
         'module': module,
         'module_name': meta['name'],
@@ -367,7 +484,7 @@ def build_payload(sid, domain, module, extra=None):
         'manifest': {'ready': man.get('ready'), 'module_ok': True,
                      'module_gates': MODULE_GATES.get(module, []),
                      'items': man.get('items')},
-        'extra': extra or {},
+        'extra': extra,
     }
     # 两三个小时的课堂音频一次上传不现实：给出按 5 分钟切片的计划（16 kHz/mono/16-bit = 32 kB/s）
     if module == 'asr':
@@ -404,7 +521,9 @@ def create_task(sid, domain='video', module='asr', note=None, asset_id=None):
     task = {
         'id': tid, 'session_id': sid, 'domain': domain, 'module': module,
         'module_name': MODULE_MAP[module]['name'],
-        'state': '待上云' if configured() else '未配置',
+        # 本地通道不需要云端配置：选 local 且本机可用时，任务就是「待发送」
+        'state': ('待上云' if (configured() or _local_ready(module)) else '未配置'),
+        'route': channels.get(module),
         'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         'provider': config.CLOUD_PROVIDER or None,
         'note': note or '',
@@ -412,10 +531,14 @@ def create_task(sid, domain='video', module='asr', note=None, asset_id=None):
         'attempts': 0,
         'result': None,
         'log': [{'at': time.strftime('%Y-%m-%d %H:%M:%S'),
-                 'msg': '载荷已构造（%d 个文件、%.1f MB）；发送器已接入（asr → Paraformer），'
+                 'msg': '载荷已构造（%d 个文件、%.1f MB）；发送器：%s，'
                         '点「发送」才会真正发请求。'
                         % (sum(len(i['artifacts']) for i in payload['inputs']),
-                           payload['bytes_total'] / 1024.0 / 1024.0)}],
+                           payload['bytes_total'] / 1024.0 / 1024.0,
+                           'asr → Paraformer' if module == 'asr'
+                           else 'embedding → 句向量（只送文本）' if module == 'embedding'
+                           else 'ocr → 课件图片页（只送缺字页）' if module == 'ocr'
+                           else '未接入（只登记）')}],
     }
     if not configured():
         task['log'].append({'at': task['created_at'],
@@ -482,6 +605,31 @@ def ingest_result(tid, body):
     t['state'] = '已回填'
     # ASR 结果直接补成候选转写：不标成正式转写，因为云端识别同样会错，
     # 综述里说的"共享误差"在这里落成一条状态——候选，等复核人确认。
+    if t['module'] == 'embedding' and (body.get('candidates') or []):
+        # 召回结果只进任务 JSON：它是「判读的候选」，不是数据本身。
+        # 写进 InputValue 就等于让余弦相似度冒充 c_jk，A 的 V 会变成模型定的。
+        t['applied'] = {
+            'checkpoints': len(body.get('candidates') or []),
+            'blocks': body.get('blocks'),
+            'candidates': sum(len(c.get('top') or []) for c in body.get('candidates') or []),
+            'written_to_db': False,
+            'note': '只作判读候选：不写 InputValue、不改 c_jk、不出分',
+        }
+    if t['module'] == 'ocr' and body.get('pages_requested') is not None:
+        # 回填的是「课件文字」这一份派生物，不是分数：D 要人按时段标，
+        # 所以这里只报识别了多少页、多少字、写回了哪个文件。
+        t['applied'] = {
+            'pages_requested': body.get('pages_requested'),
+            'pages_ocr': body.get('pages_ocr'),
+            'pages_failed': body.get('pages_failed'),
+            'chars': body.get('chars'),
+            'assets': [{'asset_code': a.get('asset_code'), 'pages_ocr': a.get('pages_ocr'),
+                        'ocr_pages': a.get('ocr_pages'), 'text_pages': a.get('text_pages'),
+                        'text_chars': a.get('text_chars')} for a in body.get('assets') or []],
+            'written_to': 'data/derived/<asset>/slides_text.json',
+            'read_ref': body.get('read_ref'),
+            'note': '只补缺字页的文本；A5 的 D（Tread/Tteach）仍要人按互斥时段标注',
+        }
     if t['module'] == 'asr' and (body.get('segments') or body.get('raw_text')):
         try:
             t['applied'] = _apply_asr(t['session_id'], body, body.get('asset_id'))
@@ -550,6 +698,116 @@ def _hint_of(asset, siblings=()):
     return 'mix'
 
 
+def _send_embedding(t, tid):
+    """把载荷里的文本向量化，按余弦给每个检查点挑候选句。
+
+    与 asr 守同样的边界：失败置「失败」并留原因，不静默回退成「待上云」；
+    不同的是它**不碰数据库**——recall 是给人判 c_jk 的参考，写库就成了模型替人判。
+    """
+    from services import cloud_embedding, local_embedding
+
+    local = (t.get('route') == 'local' or channels.get('embedding') == 'local')
+    impl = local_embedding if local else cloud_embedding
+    t['route'] = 'local' if local else 'cloud'
+    t['state'] = '上云中'
+    t['attempts'] = int(t.get('attempts') or 0) + 1
+    t['error'] = None
+    n_tg = len(((t.get('payload') or {}).get('extra') or {}).get('targets') or [])
+    t.setdefault('log', []).append({
+        'at': _now(), 'msg': '开始召回（%s）：%s，目标端 %d 个检查点'
+                             % ('本地' if local else '云端',
+                                impl.model() if local else
+                                '%s / %s' % (cloud_embedding.provider(), cloud_embedding.model()),
+                                n_tg)})
+    _save(t)
+
+    def on_event(ev):
+        t.setdefault('log', []).append({'at': _now(), 'msg': ev.get('msg') or '',
+                                        'level': ev.get('level') or 'info'})
+        _save(t)
+
+    try:
+        body = impl.retrieve(t.get('payload') or {}, on_event=on_event)
+    except Exception as exc:
+        t['state'] = '失败'
+        t['error'] = str(exc)
+        detail = getattr(exc, 'detail', None)
+        if detail:
+            t['error_detail'] = detail
+        t.setdefault('log', []).append({'at': _now(), 'msg': '召回失败：%s' % exc, 'level': 'error'})
+        _save(t)
+        repo.audit(config.AUDIT_ACTOR, 'cloud_task_send', 'Session', t.get('session_id'),
+                   {'task': tid, 'state': '失败', 'module': 'embedding', 'error': str(exc)[:300]})
+        return t
+
+    body['session_id'] = t.get('session_id')
+    t = ingest_result(tid, body)
+    t.setdefault('log', []).append({
+        'at': _now(),
+        'msg': '召回完成：%d 个检查点 × %d 个话语块，用时 %.1f s，%d tokens（%d 次请求）'
+               % (body.get('checkpoints') or 0, body.get('blocks') or 0, body.get('elapsed_s') or 0,
+                  (body.get('usage') or {}).get('total_tokens') or 0,
+                  (body.get('usage') or {}).get('requests') or 0)})
+    _save(t)
+    repo.audit(config.AUDIT_ACTOR, 'cloud_task_send', 'Session', t.get('session_id'),
+               {'task': tid, 'state': '已回填', 'module': 'embedding',
+                'candidates': sum(len(c.get('top') or []) for c in body.get('candidates') or [])})
+    return t
+
+
+def _send_ocr(t, tid):
+    """识别课件里缺文本层的页。与另两个发送器的区别：它改的是**派生文件**，
+    不是数据库——`slides_text.json` 是课件文字的本地副本，识别的产物就并回那里。
+    """
+    from services import cloud_ocr, local_ocr
+
+    local = (t.get('route') == 'local' or channels.get('ocr') == 'local')
+    impl = local_ocr if local else cloud_ocr
+    t['route'] = 'local' if local else 'cloud'
+    t['state'] = '上云中'
+    t['attempts'] = int(t.get('attempts') or 0) + 1
+    t['error'] = None
+    plan = ((t.get('payload') or {}).get('extra') or {}).get('ocr_pages') or []
+    t.setdefault('log', []).append({
+        'at': _now(), 'msg': '开始%s识别 %d 页（%s）'
+                             % ('本机' if local else '云端', len(plan),
+                                'RapidOCR / PP-OCR onnx' if local else
+                                '%s / %s' % (cloud_ocr.provider(), cloud_ocr.model()))})
+    _save(t)
+
+    def on_event(ev):
+        t.setdefault('log', []).append({'at': _now(), 'msg': ev.get('msg') or '',
+                                        'level': ev.get('level') or 'info'})
+        _save(t)
+
+    try:
+        body = impl.recognize(t.get('payload') or {}, on_event=on_event)
+    except Exception as exc:
+        t['state'] = '失败'
+        t['error'] = str(exc)
+        detail = getattr(exc, 'detail', None)
+        if detail:
+            t['error_detail'] = detail
+        t.setdefault('log', []).append({'at': _now(), 'msg': '识别失败：%s' % exc, 'level': 'error'})
+        _save(t)
+        repo.audit(config.AUDIT_ACTOR, 'cloud_task_send', 'Session', t.get('session_id'),
+                   {'task': tid, 'state': '失败', 'module': 'ocr', 'error': str(exc)[:300]})
+        return t
+
+    t = ingest_result(tid, body)
+    t.setdefault('log', []).append({
+        'at': _now(),
+        'msg': '识别完成：%d/%d 页、%d 字，用时 %.1f s，%d tokens'
+               % (body.get('pages_ocr') or 0, body.get('pages_requested') or 0,
+                  body.get('chars') or 0, body.get('elapsed_s') or 0,
+                  (body.get('usage') or {}).get('total_tokens') or 0)})
+    _save(t)
+    repo.audit(config.AUDIT_ACTOR, 'cloud_task_send', 'Session', t.get('session_id'),
+               {'task': tid, 'state': '已回填', 'module': 'ocr',
+                'pages': body.get('pages_ocr'), 'chars': body.get('chars')})
+    return t
+
+
 def send_task(tid):
     """把 asr 任务真正送到 Paraformer，再把返回落成候选转写。
 
@@ -563,13 +821,27 @@ def send_task(tid):
     t = get_task(tid)
     if t.get('state') in ('已回填', '已取消'):
         raise AppError('CONFLICT', '任务已是「%s」，不再发送' % t['state'], 409)
-    if not configured():
+    route = channels.get(t.get('module'))
+    if route == 'local' and not channels.local_ready(t.get('module')):
+        info = channels.status()
+        row = next((i for i in info['items'] if i['module'] == t.get('module')), {})
+        raise AppError('LOCAL_UNAVAILABLE',
+                       '这条能力选的是「本地」，但本机缺件：%s。可在「能力矩阵」切回云端，'
+                       '或补齐依赖后重试' % '、'.join((row.get('local') or {}).get('missing') or ['未知']),
+                       409, {'state': t.get('state'), 'channel': 'local',
+                             'missing': (row.get('local') or {}).get('missing') or []})
+    if route != 'local' and not configured():
         raise AppError('CLOUD_NOT_CONFIGURED',
                        '未配置 ONTO_CLOUD_BASE / ONTO_CLOUD_KEY：未发出任何请求',
-                       409, {'state': t.get('state')})
+                       409, {'state': t.get('state'), 'channel': route})
+    if t.get('module') == 'embedding':
+        return _send_embedding(t, tid)
+    if t.get('module') == 'ocr':
+        return _send_ocr(t, tid)
     if t.get('module') != 'asr':
         raise AppError('BAD_REQUEST',
-                       '发送器目前只接了 asr（Paraformer）；「%s」仍是登记态，不发请求'
+                       '发送器目前只接了 asr（Paraformer）、embedding（句向量）与 ocr（课件图片页）；'
+                       '「%s」仍是登记态，不发请求'
                        % MODULE_MAP.get(t.get('module'), {}).get('name', t.get('module')), 400)
 
     pick = _pick_audio(t.get('payload') or {})
@@ -582,7 +854,10 @@ def send_task(tid):
              or next((a for a in siblings if a.get('asset_code') == pick.get('code')), None))
     hint = _hint_of(asset, siblings)
 
+    # 转写没有本地路（本机不提供 ASR 推理）：channels.get('asr') 恒为 cloud，
+    # 这里不再分叉，`route` 只可能来自 embedding / ocr 那两条。
     t['state'] = '上云中'
+    t['route'] = 'cloud'
     t['attempts'] = int(t.get('attempts') or 0) + 1
     t['error'] = None
     t.setdefault('log', []).append({

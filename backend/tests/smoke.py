@@ -569,6 +569,70 @@ def _cloud_send_guard():
 case('cloud_send_guard', lambda: _cloud_send_guard())
 
 
+def _channel_switch():
+    """「跑在哪」这件事：两路可选、切了要真变、非法值要拒、能力矩阵要跟着改。
+
+    转写没有本地路（本机不提供 ASR 推理），所以这里只认 embedding / ocr；
+    asr 必须被 POST 拒掉，否则界面会有个点了不生效的按钮。
+
+    切完必须切回原值——用例不能改变这台机器的通道选择（否则下一次跑冒烟
+    就不是同一个起点，本地缺件时更会连带后面几个用例红得莫名其妙）。
+    """
+    before = need(http('GET', '/api/channels')[1], 'items')
+    mods = {i['module']: i for i in before['items']}
+    if set(mods) != {'embedding', 'ocr'}:
+        raise AssertionError('通道接口应报两路（embedding/ocr），实际 %s' % sorted(mods))
+    for i in mods.values():
+        if i['channel'] not in ('local', 'cloud'):
+            raise AssertionError('%s 通道值不合法：%s' % (i['module'], i['channel']))
+        for side in ('local', 'cloud'):
+            if 'available' not in (i[side] or {}):
+                raise AssertionError('%s 的 %s 一侧缺少 available' % (i['module'], side))
+    # 能力矩阵必须自带「本机能不能点」：缺 available 时前端按钮永远置灰
+    caps = need(http('GET', '/api/capabilities')[1], 'items')['items']
+    if any(c.get('code') == 'asr' and c.get('routable') for c in caps):
+        raise AssertionError('asr 不该有本地路线（routable 应为假）')
+    for c in caps:
+        if c.get('routable'):
+            rl = c.get('route_local') or {}
+            if 'available' not in rl or 'missing' not in rl:
+                raise AssertionError('%s 的 route_local 缺 available/missing，按钮会永远置灰' % c['code'])
+    orig = {m: i['channel'] for m, i in mods.items()}
+    try:
+        for m in ('embedding', 'ocr'):
+            to = 'local' if orig[m] == 'cloud' else 'cloud'
+            d = need(http('POST', '/api/channels', {'module': m, 'channel': to})[1])
+            if d.get('channel') != to:
+                raise AssertionError('%s 切换未生效' % m)
+            now = {i['module']: i for i in need(http('GET', '/api/channels')[1],
+                                                 'items')['items']}[m]
+            if now['channel'] != to:
+                raise AssertionError('%s 读回来的通道不是 %s' % (m, to))
+            # 能力矩阵的「提供方 / 状态」必须跟着通道走，否则界面上的按钮就是在骗人
+            caps = need(http('GET', '/api/capabilities')[1], 'items')['items']
+            cap = next((c for c in caps if c.get('code') == m), {})
+            if cap.get('route') != to:
+                raise AssertionError('能力矩阵 %s 的 route 仍是 %s' % (m, cap.get('route')))
+            if to == 'local' and cap.get('status') != 'local':
+                raise AssertionError('切本地后 %s 状态应报 local，实际 %s'
+                                     % (m, cap.get('status')))
+    finally:
+        for m, chn in orig.items():
+            http('POST', '/api/channels', {'module': m, 'channel': chn})
+    # 非法输入：不能静默当成 cloud
+    for body in ({'module': 'asr', 'channel': 'local'},
+                 {'module': 'vision', 'channel': 'local'},
+                 {'module': 'ocr', 'channel': 'auto'}):
+        ok, js = http('POST', '/api/channels', body, expect=400)
+        if not ok:
+            raise AssertionError('非法通道参数应 400，实际 %s'
+                                 % json.dumps(js, ensure_ascii=False)[:150])
+    return True
+
+
+case('channel_switch', lambda: _channel_switch())
+
+
 case('empty_evidence_is_null', lambda: _empty_evidence())
 
 
@@ -893,7 +957,13 @@ def main():
         # 否则 cloud_status 会看到真实 Key 而误报。
         env = dict(os.environ, ONTO_PORT=str(PORT), ONTO_CLOUD_BASE='', ONTO_CLOUD_KEY='',
                    ONTO_CLOUD_PROVIDER='',
-                   ONTO_CLOUD_CONF=os.path.join(BACKEND, 'tests', 'no-cloud.json'))
+                   ONTO_CLOUD_CONF=os.path.join(BACKEND, 'tests', 'no-cloud.json'),
+                   # 通道也钉在云端：本机 conf/channels.local.json 若选了 local，
+                   # 「未配置 → 409」这条用例就跑不出来了。
+                   # 指到临时文件而不是 conf/：channel_switch 用例会真的写一次这个文件
+                   ONTO_CHANNELS_CONF=os.path.join(
+                       os.environ.get('TEMP') or os.environ.get('TMP') or '.',
+                       'onto_smoke_channels.json'))
         proc = subprocess.Popen([sys.executable, os.path.join(BACKEND, 'app.py')], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(60):
@@ -929,6 +999,12 @@ def main():
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
+        # 通道用例会写这个临时文件：留着无所谓，但它代表的是冒烟过程中的中间状态，
+        # 不是这台机器的选择，删掉更干净
+        try:
+            os.remove(env['ONTO_CHANNELS_CONF'])
+        except Exception:
+            pass
     return 0 if not fails else 1
 
 

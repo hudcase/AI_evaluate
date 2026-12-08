@@ -117,24 +117,32 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
      -F file=@sample.wav -F model=paraformer -F response_format=verbose_json
 ```
 
-**本机自建（`tools/local_asr_server.py`，CPU 可跑，零 torch）**
+**本机自建（需自备 funasr 兼容服务）**
 
-没有 GPU、也不想为演示装 torch 时的选择：sherpa-onnx 上的 paraformer-zh(int8) +
-CT-transformer 标点 + pyannote/CAM++ 说话人分离，全部 onnx，**契约与 funasr-server 一致**，
-所以 `cloud_asr.py` 的 funasr 分支一行不改就能接。它不是 mock——文本是真识别结果。
+> **2026-12-08 起本包不再内置本机转写引擎**：原 `backend/tools/local_asr_server.py`
+> （sherpa-onnx paraformer-zh int8 + CT-transformer + pyannote/CAM++）与
+> `services/local_asr.py`、583 MB 模型已删。原因有两条：说话人分离在 CPU 小模型上不稳
+> （片内阈值聚类仍会把同一人劈成两个），错字率也明显高于 paraformer-v2；留着它等于给一条
+> "能用但不可信"的本地路。**能力矩阵里转写那一行没有「本机」可选**，只有云端。
+
+要内网自建，仍然可以：起一个 funasr 兼容服务（自备 torch 环境或 funasr-server 包装），
+把 `ONTO_CLOUD_BASE` 指向它——`cloud_asr.py` 的 funasr 分支一行不改就能接：
 
 ```bash
-pip install --target D:/tmp/asrstack sherpa-onnx onnxruntime numpy     # 约 60 MB
-# 模型（约 550 MB，放到同一个根目录，目录名见 --models 的默认映射）
-#   sherpa-onnx-paraformer-zh-2023-09-14/{model.int8.onnx,tokens.txt}
-#   sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12/model.onnx
-#   sherpa-onnx-pyannote-segmentation-3-0/model.onnx
-#   3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
-PYTHONPATH=D:/tmp/asrstack python backend/tools/local_asr_server.py \
-    --port 8801 --models D:/tmp/asr-models --threads 8 --warm
+set ONTO_CLOUD_BASE=http://127.0.0.1:8000
+set ONTO_CLOUD_PROVIDER=local-funasr
 ```
 
-实测（16 核 CPU、300 s 片、16 kHz 单声道）：
+自检：
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+     -F file=@sample.wav -F model=paraformer -F response_format=verbose_json
+```
+
+以下是被删掉的那套实现的实测与教训，留作对照——**不要照着它重建本地转写**，
+它正是被判定"不可信"的那条路（16 核 CPU、300 s 片、16 kHz 单声道）：
 
 | 环节 | 用时 | 折算 |
 | --- | --- | --- |
@@ -142,13 +150,12 @@ PYTHONPATH=D:/tmp/asrstack python backend/tools/local_asr_server.py \
 | 加标点（CT-transformer） | < 1 s / 片 | — |
 | 说话人分离（pyannote+CAM++） | 33–37 s / 300 s 片 | 最慢的一环，约占总时长 2/3 |
 
-两条与实现绑定的经验：
+两条与实现绑定的经验（对任何自建 ASR 都成立）：
 
 1. **标点模型不能省**。B6 靠「？」认问句，没有标点等于把邀答数判成 0；paraformer 本身不出标点。
 2. **片内不要固定 `num_clusters=2`**。一片 300 s 里常常只有一个人在说，硬聚成 2 簇会把同一个人
-   劈成两个「说话人」，之后按累计时长判教师就会判反。这里用阈值聚类，再用 CAM++ 嵌入把片内簇号
-   映射到全局锚点（`chunk_000` 清空锚点），跨片标签才连续——这正是 §3.1 说的「切片时每片各自聚类」
-   的补救办法。
+   劈成两个「说话人」，之后按累计时长判教师就会判反。阈值聚类 + 跨片锚点对齐能缓解，
+   但缓解不等于可信——这也是本包最终撤掉本地转写的原因。
 
 **阿里云百炼（dashscope）**
 
@@ -372,8 +379,8 @@ ONTO_MYSQL_DB=onto_smoke python backend/tests/smoke.py --spawn
 
 1. **dashscope 已真跑通，但只跑过 paraformer-v2**。2026-12-08 用真实 Key 跑 2 h 50 min 课堂录音：
    35 片全成功、310.5 s、1221 句、覆盖率 90.8%（明细见 §五「实测记录」）。**打包版 `funasr-server`
-   的 `verbose_json` 仍未核**——我们跑的是自己写的同契约服务（`tools/local_asr_server.py`），
-   字段形状对齐的是 funasr 的公开契约，不是那个包的实现。
+   的 `verbose_json` 仍未核**——字段形状对齐的是 funasr 的公开契约，不是那个包的实现。
+   自建服务需自己准备（本包已不含本机转写引擎，见步骤 4）。
 2. **自建服务的内存边界要看清**。300 s 片（9.6 MB）很稳；**整段 313 MB 走 multipart 会卡死**：
    发送侧要把整个文件读进内存再拼 multipart（约 626 MB），服务侧还要 split 出副本，
    本机只剩 1.4 GB 可用内存时实测 4 分钟无响应。所以自建一律切片（`ONTO_ASR_WHOLE=never`），
@@ -390,6 +397,53 @@ ONTO_MYSQL_DB=onto_smoke python backend/tests/smoke.py --spawn
    服务端跑完）；但没有后台队列与进度条——这是刻意的：要上队列就得连状态机一起做，等确认长期使用再动。
 
 ---
+
+## 六.5 检查点召回（embedding）：只送文本，只做候选排序
+
+转写解决「说了什么」，但 A 的覆盖维度 V 还要回答「说的内容覆盖了哪条检查点」。
+这一段由 `services/cloud_embedding.py` 做，边界只有一句：**它排序，人判定**。
+
+### 送什么
+
+| 项 | 内容 |
+| --- | --- |
+| 语料端 | 已核对转写里的**教师**话轮，并按约 220 字并块（1164 句 → 227 块） |
+| 目标端 | 每个检查点的判据文本（前面拼上目标文本做语境） |
+| 不送 | 音频、原片、学员话轮、候选转写、任何个人标识 |
+
+载荷里会先把已核对转写导成 `data/derived/<asset>/transcript.json`（每家每次都重写，
+避免把上一版文本送出去），再把它作为 `transcript.json` 工件挂进 `inputs`；
+检查点判据在 `extra.targets`。**载荷就是发出去的全部文本**，复核时照着它回看即可。
+
+### 两条后端
+
+| | dashscope `text-embedding-v3` | 自建 BGE-M3 / bge-small-zh |
+| --- | --- | --- |
+| 地址 | `ONTO_CLOUD_BASE=https://dashscope.aliyuncs.com` | `ONTO_EMBED_BASE=http://内网:8080` |
+| 密钥 | `ONTO_CLOUD_KEY` 必有 | 可无（自建常不鉴权） |
+| 接口 | `POST /api/v1/services/embeddings/text-embedding/text-embedding` | `POST {base}/v1/embeddings`（OpenAI 兼容） |
+| 单请求上限 | **10 条**（多了直接 400 `batch size is invalid`） | 16 条 |
+| 维度 | 1024（返回已归一化） | BGE-M3 1024 |
+
+### 实测（2026-12-08，S-2026-1202，2 h 50 min 课堂）
+
+| 项目 | 值 |
+| --- | --- |
+| 规模 | 教师话轮 1164 句 → 227 块；检查点 2 个 |
+| 耗时 | **11.8 s**（117 次请求，10 条/次） |
+| tokens | 28 309 |
+| 费用 | 约 **¥0.02**（text-embedding-v3 按量计费） |
+| 结果 | 每个检查点前 5 句，带时码与余弦；例：判据「讲清算力/模型/应用三层」的 top1 是 0.62 的那句「……最重要的第一个指标就是人均的算力……」 |
+
+### 三条不能越的线
+
+1. **不写库**。结果只在任务 JSON（`result.body`），`applied.written_to_db=false`。
+   写进 `InputValue` 就等于让余弦冒充 `c_jk`，A 的 V 会变成模型定的。
+2. **不设阈值**。没有「相似度 > 0.6 就算覆盖」这种规则——分数只排序，判读看句子本身。
+3. **只读已核对转写**。候选里的错字会被当成「教师原话」拿去比对，等于拿识别误差当证据。
+
+界面上这块挂在 A 卡底部（「检查点召回候选」），一行一句带时码，`跑召回` 会先报
+「要送多少条、去哪家、约多少钱」再发。
 
 ## 七、与 v3.0 口径的对应
 

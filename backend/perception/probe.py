@@ -21,7 +21,7 @@ def _ffprobe(path):
     if not exe:
         return None
     cmd = [exe, '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', path]
-    p = subprocess.run(cmd, capture_output=True)
+    p = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if p.returncode != 0:
         return None
     try:
@@ -67,7 +67,7 @@ def _ffmpeg_header(path):
         return None
     try:
         p = subprocess.run([exe, '-hide_banner', '-i', path],
-                           capture_output=True, timeout=30)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except Exception:
         return None
     text = (p.stderr or b'').decode('utf-8', 'replace')

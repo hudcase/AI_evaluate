@@ -140,7 +140,7 @@ def cut_chunk(src, dst, t0, dur):
     cmd = [exe, '-y', '-hide_banner', '-loglevel', 'error',
            '-ss', '%.3f' % t0, '-t', '%.3f' % dur, '-i', src,
            '-ac', '1', '-ar', str(TARGET_SR), '-acodec', 'pcm_s16le', dst]
-    p = subprocess.run(cmd, capture_output=True)
+    p = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if p.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) < 1024:
         raise AsrError('切片失败 %s：%s' % (os.path.basename(dst),
                                           p.stderr.decode('utf-8', 'replace')[:200]))
