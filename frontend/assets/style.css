@@ -144,6 +144,15 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.tbl th, table.tbl td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line-2); vertical-align: top; }
 table.tbl th { font-weight: 600; color: var(--ink-2); background: #fafbfd; font-size: 12.5px; white-space: nowrap; }
 table.tbl tr:hover td { background: #fbfcff; }
+/* 选中行必须有可见的落点：以前只有 class="sel" 没有样式，点一行后页面「看起来没反应」
+   （右侧就绪度在三场之间恰好相同，于是完全看不出切没切）。左强调条 + 底色一起用。 */
+table.tbl tr.sel td { background: var(--brand-2); }
+table.tbl tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--brand); }
+table.tbl tr[data-pick] { cursor: pointer; }
+/* 同页切换（换场次 / 换域）时的过渡：只把正在更新的那两块变淡，左侧列表保持清晰，
+   数据回来立刻恢复。比整页清空重画稳，也比"整屏变灰"轻。 */
+.is-loading { opacity: .5; pointer-events: none; transition: opacity .12s ease; }
+#view { transition: opacity .12s ease; }
 table.tbl td.num { text-align: right; font-variant-numeric: tabular-nums; }
 table.tbl.compact th, table.tbl.compact td { padding: 6px 9px; }
 table.tbl.fixed { table-layout: fixed; }

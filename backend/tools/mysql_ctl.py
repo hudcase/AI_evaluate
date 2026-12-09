@@ -61,7 +61,9 @@ def port_open(timeout=1.0, host=None, port=None):
         s.close()
 
 
-def wait_ready(seconds=45):
+def wait_ready(seconds=90):
+    """等端口就绪。90 s 是给「上次没正常关闭 + InnoDB 崩溃恢复」留的余量：
+    45 s 时大 datadir 仍在回放 redo，会被误判成「MySQL 起不来」。"""
     for _ in range(int(seconds * 2)):
         if port_open():
             return True
@@ -136,6 +138,26 @@ def ensure_db():
     return 'failed'
 
 
+def _spawn_detached(exe, args, log, base_flags):
+    """起 mysqld 并尽量「脱钩」：先试脱离 Windows Job，被策略拒绝再退回普通 detached。
+
+    只加 DETACHED_PROCESS 并不能挡住「父进程所在的 Job 被回收」：启动器如果跑在
+    任务计划、终端宿主或 IDE 的后台任务里，回收整个 Job 会连 mysqld 一起带走，
+    症状就是「刚才还能用，过一会儿数据库自己没了」。BREAKAWAY_FROM_JOB 才是那道保险。
+    """
+    tries = [base_flags | 0x01000000, base_flags] if os.name == 'nt' else [base_flags]
+    last = None
+    for flags in tries:
+        try:
+            with open(log, 'ab') as lf:
+                return subprocess.Popen([exe] + args, stdout=lf, stderr=lf,
+                                        close_fds=True, creationflags=flags)
+        except OSError as exc:
+            last = exc
+            print('  以 flags=0x%X 启动失败（%s），改试普通方式' % (flags, exc))
+    raise last
+
+
 def start():
     basedir = find_basedir()
     if not basedir:
@@ -157,15 +179,14 @@ def start():
             return 2
     if not os.path.isfile(ini):
         write_ini(basedir, datadir, ini)
-    print('启动 mysqld ...')
-    # 关键：mysqld 必须脱离启动它的进程组/作业对象，否则双击 bat 的窗口一关、
-    # 或启动器所在控制台退出，mysqld 会被连带杀掉，表现为“上次还能用，这次打不开”。
+    print('启动 mysqld ...（最多等 90 秒就绪）')
+    # 关键：mysqld 必须脱离开启它的进程组/作业对象，否则双击 bat 的窗口一关、
+    # 或启动器所在控制台/后台任务退出，mysqld 会被连带杀掉，表现为"上次还能用，这次打不开"。
     flags = 0
     if os.name == 'nt':
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    with open(log, 'ab') as lf:
-        subprocess.Popen([os.path.join(basedir, 'bin', 'mysqld.exe'), '--defaults-file=' + ini],
-                         stdout=lf, stderr=lf, close_fds=True, creationflags=flags)
+    _spawn_detached(os.path.join(basedir, 'bin', 'mysqld.exe'),
+                    ['--defaults-file=' + ini], log, flags)
     if not wait_ready():
         print('端口未就绪，查看日志：%s' % log)
         return 2

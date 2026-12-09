@@ -142,8 +142,18 @@ def cut_chunk(src, dst, t0, dur):
            '-ac', '1', '-ar', str(TARGET_SR), '-acodec', 'pcm_s16le', dst]
     p = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
     if p.returncode != 0 or not os.path.isfile(dst) or os.path.getsize(dst) < 1024:
-        raise AsrError('切片失败 %s：%s' % (os.path.basename(dst),
-                                          p.stderr.decode('utf-8', 'replace')[:200]))
+        # rc / 文件大小 / stderr 三样一起报：Windows 上 ffmpeg 偶发「rc 非 0 但 stderr 为空」，
+        # 只报 stderr 会得到一条「切片失败 xxx.wav：」的空消息，完全没法定位。
+        size = os.path.getsize(dst) if os.path.isfile(dst) else -1
+        err = (p.stderr or b'').decode('utf-8', 'replace').strip()
+        raise AsrError('切片失败 %s（rc=%s，size=%s）：%s'
+                       % (os.path.basename(dst), p.returncode, size,
+                          err[:200] or '(stderr 为空)'),
+                       {'cmd': cmd, 'cwd': os.getcwd(),
+                        'src': src, 'src_exists': os.path.isfile(src),
+                        'dst_dir': os.path.dirname(dst),
+                        'dst_dir_exists': os.path.isdir(os.path.dirname(dst)),
+                        'stdout': (p.stdout or b'').decode('utf-8', 'replace')[:300]})
     return dst
 
 

@@ -16,8 +16,10 @@
 （2026-12-07 前 B1 是直接 open(params.json)，其余常量硬编码在 perception/audio.py，
 参数集"冻结"实际只校验数据库那一行。）
 """
+import bisect
 import json
 import re
+import time
 
 import repo
 from ontology import loader
@@ -38,12 +40,31 @@ def han_count(text):
     return len(re.findall(r'[\u4e00-\u9fff0-9]', text or ''))
 
 
+# 一次开页里会反复要同一份转写（就绪度逐指标、A 的开场窗、B1 的字数、B6 的话轮配对…），
+# 每次 1221 句要 0.8 s，十来个指标就把「切换页面」拖成几秒。这里按场次做几秒的短缓存，
+# 写操作或评价前会显式清掉（见 evaluate.evaluate_session），不会把旧转写算进分里。
+_UTT_CACHE = {}
+_UTT_TTL = 3.0
+
+
+def clear_utterance_cache(sid=None):
+    if sid is None:
+        _UTT_CACHE.clear()
+    else:
+        for k in [k for k in _UTT_CACHE if k[0] == sid]:
+            _UTT_CACHE.pop(k, None)
+
+
 def transcript_utterances(sid, include_candidate=False):
     """取本场次可用转写的话语段落。
 
     默认只认「已核对 / 已冻结」：候选（含云端 ASR 回填）里的错字会一路算进语速与
     话语比例，等于把识别误差当教学证据。要算候选的话，调用方必须显式开口。
     """
+    key = (sid, bool(include_candidate))
+    hit = _UTT_CACHE.get(key)
+    if hit and (time.time() - hit[0]) < _UTT_TTL:
+        return list(hit[1])
     assets = repo.related('Session', sid, 'hasAsset')
     out = []
     for a in assets:
@@ -52,7 +73,8 @@ def transcript_utterances(sid, include_candidate=False):
                 continue
             out.extend(repo.related('Transcript', t['id'], 'hasUtterance'))
     out.sort(key=lambda u: (float(u.get('start_s') or 0), float(u.get('end_s') or 0)))
-    return out
+    _UTT_CACHE[key] = (time.time(), out)
+    return list(out)
 
 
 def transcript_pending(sid):
@@ -110,26 +132,41 @@ def calc_audio_b1(sid, ind):
     dur = float(ana.get('duration_s') or 0)
     if dur <= 0:
         return None, '音频时长未知'
-    segs = [(float(a), float(b)) for a, b in ana.get('speech_segments') or []]
+    segs = sorted((float(a), float(b)) for a, b in ana.get('speech_segments') or [])
+    # VAD 段同样只扫窗附近那几段：一节课有上千段，反复全量求交也是几百毫秒。
+    seg_starts = [x[0] for x in segs]
+    seg_span = max([b - a for a, b in segs] or [0])
     n_win = int(dur // wlen) + (1 if dur % wlen > 0 else 0)
     rows = []
+    # 每句话的字数与起止先算一次，按开始时间排序；窗内只扫可能与它重叠的那几句。
+    # 早先的写法对每个 30 s 窗都遍历全部句子（2 h 50 min 的课 = 342 窗 × 1221 句
+    # ≈ 42 万次），光这一项就让页面切一次卡半秒。
+    items = []
+    for u in utts:
+        a0 = float(u.get('start_s') or 0)
+        a1 = float(u.get('end_s') or 0)
+        items.append((a0, a1, han_count(u.get('text'))))
+    items.sort()
+    starts = [x[0] for x in items]
+    max_span = max([a1 - a0 for a0, a1, _ in items] or [0])
     for i in range(n_win):
         w0, w1 = i * wlen, min(dur, (i + 1) * wlen)
-        sp = sum(_overlap(w0, w1, a, b) for a, b in segs)
+        sp = sum(_overlap(w0, w1, a, b) for a, b in
+                 segs[bisect.bisect_left(seg_starts, w0 - seg_span):
+                      bisect.bisect_left(seg_starts, w1)])
         if sp < min_sp:
             continue
         # 按重叠时长把句子里的汉字「摊」到窗里：一句话跨两个 30 s 窗时，
         # 早先的写法只要沾边就把整句字数记进两个窗，字数是凭空翻倍的
         # （实测 2h50m 课堂录音被抬到 345 字/分，p90 到 462 字/分，明显不是人话速度）。
         chars = 0.0
-        for u in utts:
-            a0 = float(u.get('start_s') or 0)
-            a1 = float(u.get('end_s') or 0)
+        lo = bisect.bisect_left(starts, w0 - max_span)
+        hi = bisect.bisect_left(starts, w1)
+        for a0, a1, n in items[lo:hi]:
             ov = _overlap(w0, w1, a0, a1)
             if ov <= 0:
                 continue
             span = a1 - a0
-            n = han_count(u.get('text'))
             chars += n * (1.0 if span <= 0 else min(1.0, ov / span))
         if chars <= 0:
             continue
@@ -258,153 +295,229 @@ def _hint(text, bg, utts):
     return {'ratio': round(ratio, 2), 'segment': seg, 'first_s': None, 'snippet': None}
 
 
-def calc_audio_a(sid, ind):
-    objs = objectives(sid)
-    if not objs:
-        return None, '尚未登记教学目标（A 的 U、V 都以目标/检查点为分母）'
-    p = loader.get().audio_params()
-    pv = loader.get().paramset_version
-    utts_all = [u for u in transcript_utterances(sid) if u.get('speaker_role') == 'teacher']
+def _weight_of(row, default=1.0):
+    try:
+        return float(row.get('weight'))
+    except (TypeError, ValueError):
+        return default
 
-    # 开场窗 W = min(ratio×T, cap)，起点取真实开课点：首条教师发声，
-    # 而不是文件 0 秒——课前设备调试、候场闲聊常占开头几分钟（术语「告知窗 W」）。
-    # 窗算不出来**不阻断汇总**：a_j 本来就由人回听判定，转写只是缩短回听路径。
-    dur = 0.0
-    for a in repo.related('Session', sid, 'hasAsset'):
-        if a.get('kind') in ('audio', 'video'):
-            dur = max(dur, float(a.get('duration_s') or 0))
-    win, win_reason = None, None
-    win_utts, win_bg, all_bg = [], {'all': set()}, {'all': set()}
-    if dur <= 0:
-        win_reason = '媒资时长未知，无法定位开场窗'
-    elif not utts_all:
-        win_reason = '没有可用的教师转写，开场窗内的告知无法定位（a_j 仍可回听判定）'
-    else:
-        w_len = min(float(p['opening_window_ratio']) * dur, float(p['opening_window_cap_s']))
-        t0 = max(0.0, float(utts_all[0].get('start_s') or 0))
-        t1 = min(dur, t0 + w_len)
-        win_utts = [u for u in utts_all if float(u.get('start_s') or 0) < t1]
-        all_bg = {'all': set().union(*[_bigrams(u.get('text')) for u in utts_all])}
-        win_bg = {'all': set().union(*[_bigrams(u.get('text')) for u in win_utts]) if win_utts else set()}
-        # 窗内覆盖：首条教师发声到窗尾之间应被转写覆盖到，否则"窗内没提"只是"窗内没转写"
-        covered = (max(float(u.get('end_s') or 0) for u in win_utts) - t0) if win_utts else 0.0
-        if not win_utts:
-            win_reason = '开场窗 [%.1f, %.1f) 内没有教师话语' % (t0, t1)
-        elif covered < 0.5 * (t1 - t0):
-            win_reason = ('开场窗 [%.1f, %.1f) 只有 %.0f s 有转写（不足一半），'
-                          '无法区分"没讲目标"与"没转写到"' % (t0, t1, covered))
-        else:
-            win = {'start_s': round(t0, 1), 'end_s': round(t1, 1), 'len_s': round(t1 - t0, 1),
-                   'rule': 'W=min(%.2f×T, %.0f s)，自首条教师发声起算'
-                           % (float(p['opening_window_ratio']), float(p['opening_window_cap_s'])),
-                   'utterances': len(win_utts), 'covered_s': round(covered, 1)}
 
-    # 录入的两级判定（a_j / c_jk）与 F：F 仍由人按互斥时段汇总，但要看它有没有录，
-    # 才能决定"有界"时给不给区间。
-    vals = {}
-    for v in repo.list_('InputValue', {'session_id': sid, 'domain': 'audio',
-                                      'indicator_code': 'A'}, limit=500):
-        var = v.get('var') or ''
-        if var == 'F' or var.startswith('a:') or var.startswith('c:'):
-            if v.get('value') is not None:
-                vals[var] = float(v['value'])
+def _latest_graded(rows):
+    """按「支撑对象」取最新一条带等级的证据（同一目标重判以最后一次为准）。"""
+    by_obj, by_cp = {}, {}
+    for e in rows:
+        if e.get('grade') is None:
+            continue
+        stamp = '%s|%s' % (e.get('updated_at') or '', e.get('created_at') or '')
+        oid, kid = e.get('supports_id'), e.get('supports_checkpoint_id')
+        if oid and (oid not in by_obj or stamp >= by_obj[oid][0]):
+            by_obj[oid] = (stamp, e)
+        if kid and (kid not in by_cp or stamp >= by_cp[kid][0]):
+            by_cp[kid] = (stamp, e)
+    return {k: v[1] for k, v in by_obj.items()}, {k: v[1] for k, v in by_cp.items()}
 
-    hints_a, hints_c, rows = [], [], []
-    missing_a, missing_c = [], []
-    sum_w = 0.0
-    u_pt = u_lo = u_hi = 0.0
+
+def has_focus_segments(sid):
+    """登记过 R/O/M 时段没有。登记了，F 就必须由时段算，手填值不再采信。"""
+    return bool(repo.list_('Segment', {'session_id': sid, 'dimension': 'focus'}, limit=1))
+
+
+def audio_a_facts(sid):
+    """A 的三维取数事实：a_j、c_jk、R/O/M 与开场窗。
+
+    A 不是「三个数加权」：规范要求
+      a_j  ← 目标级告知等级，落在 Evidence(supports→Objective).grade
+      c_jk ← 检查点级覆盖等级，落在 Evidence(supportsCheckpoint→Checkpoint).grade
+      F    ← R/(R+O+M)，R/O/M 来自 Segment(dimension=focus, label=R/O/M)
+    外加开场窗 W = min(0.10×T, 300 s)。本函数只算事实，不落库、不折分。
+    """
+    sess = repo.get('Session', sid) or {}
+    objs = repo.related('Session', sid, 'hasObjective')
+    objs.sort(key=lambda o: str(o.get('code') or ''))
+    ev_rows = repo.list_('Evidence', {'session_id': sid}, limit=2000)
+    ev_obj, ev_cp = _latest_graded(ev_rows)
+
+    objectives, checkpoints, missing = [], [], []
+    u_num = u_den = 0.0
+    v_num = v_den = 0.0
+    u_ok = bool(objs)
+    v_ok = bool(objs)
+
     for o in objs:
-        w = float(o.get('weight') or 1.0)
-        sum_w += w
-        a = vals.get('a:%s' % o['code'])
-        hints_a.append(dict(_hint(o.get('text') or '', win_bg, win_utts), objective=o['code'], approved=bool(o.get('approved'))))
+        w = _weight_of(o)
+        e = ev_obj.get(o['id'])
+        a = None if e is None else e.get('grade')
         if a is None:
-            missing_a.append(o['code'])
-            u_lo += 0.0
-            u_hi += w * 1.0
+            u_ok = False
+            missing.append('目标 %s 的告知等级 a_j' % o.get('code'))
         else:
-            u_pt += w * a
-            u_lo += w * a
-            u_hi += w * a
-        cks = checkpoints(o['id'])
-        qsum = sum(float(k.get('weight') or 1.0) for k in cks)
-        v_pt = v_lo = v_hi = 0.0
-        miss_k = []
-        for k in cks:
-            q = float(k.get('weight') or 1.0)
-            c = vals.get('c:%s.%s' % (o['code'], k['code']))
-            h = dict(_hint(k.get('criterion') or '', all_bg, utts_all), checkpoint='%s-%s' % (o['code'], k['code']))
-            hints_c.append(h)
+            a = float(a)
+            u_num += w * a
+            u_den += w
+        cps = repo.related('Objective', o['id'], 'hasCheckpoint')
+        cps.sort(key=lambda k: str(k.get('code') or ''))
+        vj_num = vj_den = 0.0
+        cp_rows = []
+        if not cps:
+            v_ok = False
+            missing.append('目标 %s 没有检查点（v_j 的分母为空）' % o.get('code'))
+        for k in cps:
+            q = _weight_of(k)
+            ec = ev_cp.get(k['id'])
+            c = None if ec is None else ec.get('grade')
             if c is None:
-                miss_k.append(k['code'])
-                v_hi += q * 1.0
+                v_ok = False
+                missing.append('检查点 %s/%s 的覆盖等级 c_jk' % (o.get('code'), k.get('code')))
             else:
-                v_pt += q * c
-                v_lo += q * c
-                v_hi += q * c
-        if qsum <= 0:
-            v_pt = v_lo = v_hi = None
-        else:
-            v_pt, v_lo, v_hi = v_pt / qsum, v_lo / qsum, v_hi / qsum
-        rows.append({'objective': o['code'], 'weight': round(w, 4), 'a': a,
-                     # v 只在检查点判全时给出：全部未判时 v_pt 会算成 0，而 0 会被
-                     # 读成"一个检查点都没覆盖"，实际是"还没判"。空值与零必须分开。
-                     'v': None if (miss_k or v_pt is None) else round(v_pt, 4),
-                     'checkpoints': len(cks), 'missing': miss_k,
-                     'hint_a': hints_a[-1].get('ratio'),
-                     'cue': bool(_A_CUE.search(o.get('text') or ''))})
-        if miss_k:
-            missing_c.append('%s（%s）' % (o['code'], '、'.join(miss_k)))
+                c = float(c)
+                vj_num += q * c
+                vj_den += q
+            cp_rows.append({'id': k['id'], 'code': k.get('code'), 'criterion': k.get('criterion'),
+                            'weight': k.get('weight'), 'grade': c,
+                            'evidence_id': (ec or {}).get('id'),
+                            'evidence_start': (ec or {}).get('start_s'),
+                            'evidence_end': (ec or {}).get('end_s'),
+                            'evidence_reviewer': (ec or {}).get('reviewer'),
+                            'evidence_note': (ec or {}).get('note')})
+            checkpoints.append({'id': k['id'], 'code': k.get('code'),
+                                'objective_id': o['id'], 'objective_code': o.get('code'),
+                                'criterion': k.get('criterion'), 'weight': k.get('weight'),
+                                'grade': c, 'evidence_id': (ec or {}).get('id'),
+                                'evidence_start': (ec or {}).get('start_s'),
+                                'evidence_end': (ec or {}).get('end_s'),
+                                'evidence_reviewer': (ec or {}).get('reviewer'),
+                                'evidence_note': (ec or {}).get('note')})
+        vj = None
+        if cps and vj_den > 0 and all(r['grade'] is not None for r in cp_rows):
+            vj = vj_num / vj_den
+            v_num += w * vj
+            v_den += w
+        objectives.append({'id': o['id'], 'code': o.get('code'), 'text': o.get('text'),
+                           'weight': o.get('weight'), 'approved': bool(o.get('approved')),
+                           'grade': a if a is None else float(a),
+                           'evidence_id': (e or {}).get('id'),
+                           'evidence_start': (e or {}).get('start_s'),
+                           'evidence_end': (e or {}).get('end_s'),
+                           'evidence_reviewer': (e or {}).get('reviewer'),
+                           'evidence_note': (e or {}).get('note'),
+                           'v_j': vj, 'checkpoints': cp_rows})
 
-    detail = {
-        'window': win or {'unavailable': win_reason},
-        'objectives': rows,
-        'hints': {'a': hints_a[:8], 'c': hints_c[:12]},
-        'missing': {'a': missing_a, 'c': missing_c},
-        'paramset_version': pv,
-        'rule': ('a_j、c_jk 由人逐项判定（0/0.5/1）；系统只做加权汇总：'
-                 'U=Σw_j·a_j/Σw_j，v_j=Σq_jk·c_jk/Σq_jk，V=Σw_j·v_j/Σw_j；'
-                 '提示列是按目标/判据文本的 2 字组重合度找出的原文定位，不是等级判定'),
+    seg_rows, sums = [], {'R': 0.0, 'O': 0.0, 'M': 0.0}
+    for s in repo.list_('Segment', {'session_id': sid}, limit=500):
+        if s.get('dimension') != 'focus':
+            continue
+        label = str(s.get('label') or '')
+        d = max(0.0, float(s.get('end_s') or 0) - float(s.get('start_s') or 0))
+        seg_rows.append({'id': s['id'], 'label': label, 'start_s': s.get('start_s'),
+                         'end_s': s.get('end_s'), 'note': s.get('note'), 'duration_s': round(d, 2)})
+        if label in sums:
+            sums[label] += d
+    # repo.list_ 没有 ORDER BY，MySQL 回来的顺序不定；按起止排好，
+    # 否则界面上「起」列会乱跳（看起来像数据坏了）。
+    seg_rows.sort(key=lambda r: (float(r.get('start_s') or 0), float(r.get('end_s') or 0)))
+    R, O, M = sums['R'], sums['O'], sums['M']
+    E = R + O + M
+    f_lo = f_hi = None
+    f_source = None
+    if E > 0:
+        f_lo = R / E
+        # M>0 时 F 有界：下界把 M 全算进 E，上界把 M 全部排除
+        f_hi = (R / (R + O)) if (M > 0 and (R + O) > 0) else f_lo
+        f_source = 'segment'
+    # 一条时段都没有时 F 就是空值：它是「互斥时段汇总」的量，没有来源就不能给数。
+    # 曾经允许手填兜底，但那等于在同一个只读栏里放一个可以商量的数——已按用户要求取消。
+
+    T = float(sess.get('planned_span_s') or 0)
+    _p = loader.get().params.get('audio') or {}
+    W = min(float(_p.get('opening_window_ratio', 0.10)) * T,
+            float(_p.get('opening_window_cap_s', 300))) if T > 0 else None
+    win_utts = []
+    if W:
+        win_utts = [u for u in transcript_utterances(sid)
+                    if u.get('speaker_role') == 'teacher'
+                    and float(u.get('start_s') or 0) < W]
+
+    return {
+        'session': sess, 't_s': T, 'w_s': W, 'window_utts': win_utts,
+        'objectives': objectives, 'checkpoints': checkpoints, 'missing': missing,
+        'segments': seg_rows, 'sums': sums,
+        'R': R, 'O': O, 'M': M, 'E': E,
+        'U': (u_num / u_den) if (u_ok and u_den > 0) else None,
+        'V': (v_num / v_den) if (v_ok and v_den > 0) else None,
+        'F': f_lo, 'F_lo': f_lo, 'F_hi': f_hi, 'f_source': f_source,
+        'auto_evidence': sum(1 for o in objectives if o['evidence_reviewer'] == 'auto') +
+                         sum(1 for c in checkpoints if c['evidence_reviewer'] == 'auto'),
     }
-    if sum_w <= 0:
-        return None, '目标权重合计为 0，U 无分母'
-    out_vals, notes = {}, []
-    if win is None:
-        notes.append('开场窗未能判定（%s），a_j 只能靠回听' % win_reason)
-    if missing_a:
-        notes.append('还有 %d 项目标未判告知等级（%s）' % (len(missing_a), '、'.join(missing_a)))
-    else:
-        out_vals['U'] = round(u_pt / sum_w, 4)
-        notes.append('U=%.3f，由 %d 项目标的告知等级按权重汇总' % (u_pt / sum_w, len(objs)))
-    u_bounds = (round(u_lo / sum_w, 4), round(u_hi / sum_w, 4))
-    v_bounds = (0.0, 1.0)
-    v_point = None
-    if missing_c:
-        notes.append('还有检查点未判覆盖等级（%s）' % '；'.join(missing_c))
-    else:
-        num = sum(float(o.get('weight') or 1.0) * (row['v'] or 0.0) for row, o in zip(rows, objs))
-        v_point = num / sum_w
-        out_vals['V'] = round(v_point, 4)
-        notes.append('V=%.3f，由 %d 个检查点的覆盖等级按目标权重汇总' % (v_point, len(hints_c)))
-        v_bounds = (v_point, v_point)
 
-    # 有界才给区间：G-AU-A1「三维未全部定值 → 只输出区间」。F 未录入时连区间也不成立。
+
+def calc_audio_a(sid, ind):
+    """A 的自动取数：证据 → a_j/c_jk，聚焦时段 → F。
+
+    只填"从已落库证据可复现地算出"的子变量；算不出的留给人工录入，
+    并在 note 里说明缺什么，不用 0 或默认值凑。
+    """
+    f = audio_a_facts(sid)
+    if not f['objectives']:
+        return None, ('本场次没有目标：A 需要先冻结目标与检查点，'
+                      '再把 a_j/c_jk 落到带时码的证据上')
+    values = {}
+    if f['U'] is not None:
+        values['U'] = round(f['U'], 6)
+    if f['V'] is not None:
+        values['V'] = round(f['V'], 6)
+    if f['F'] is not None and f.get('f_source') == 'segment':
+        # 手填兜底值不进「系统算出来的」这一栏：它本来就是人给的，
+        # 再标成 system 会让人以为时段已经登记过了。
+        values['F'] = round(f['F'], 6)
+    if not values:
+        return None, ('A 缺 %s；a_j/c_jk 必须来自带时码的目标/检查点证据，F 来自 R/O/M 聚焦时段'
+                      % '、'.join(f['missing'][:5]))
+    bounds = {}
+    if f['F'] is not None and f['F_hi'] is not None and f['F_hi'] - f['F'] > 1e-9:
+        bounds['F'] = (round(f['F'], 6), round(f['F_hi'], 6))
+    # 只差 F 时按 G-AU-A1 出区间：F=R/(R+O+M) 天然落在 [0,1]，没登记时段
+    # 就是「未定值但界已知」，A 因此是 [0.15U+0.6V, +0.25]（100 分制）。
+    # 缺 a_j / c_jk 时不给区间：那两项是 A 的实质内容，按 0–1 兜出来的区间
+    # 会宽到 [0,100] 量级，等于什么都没说——那种情形按缺测处理。
     interval = None
-    f = vals.get('F')
-    if (missing_a or missing_c) and f is not None:
-        x_lo = 0.15 * u_bounds[0] + 0.60 * v_bounds[0] + 0.25 * f
-        x_hi = 0.15 * u_bounds[1] + 0.60 * v_bounds[1] + 0.25 * f
-        interval = (round(100.0 * x_lo, 2), round(100.0 * x_hi, 2))
-        notes.append('按 G-AU-A1 只出区间 A∈[%.1f, %.1f]（未判项取 0 作下界、取 1 作上界）'
-                     % interval)
-    if not missing_a and not missing_c:
-        notes.append('三维齐全后 A 出点分；F=R/E 仍由人按互斥时段汇总录入')
-    elif f is None:
-        notes.append('F 未录入，A 无法出区间（R/E 需要互斥时段分类）')
-    detail['bounds'] = {'U': u_bounds, 'V': v_bounds, 'A': interval,
-                        'definite': not (missing_a or missing_c)}
-    return {'values': out_vals, 'detail': detail, 'interval': interval,
-            'note': '；'.join(notes)}, None
+    parts = ind.get('parts') or []
+    lack = [p['var'] for p in parts if values.get(p['var']) is None]
+    if lack == ['F']:
+        lo = hi = 0.0
+        for p in parts:
+            w = float(p.get('w') or 0)
+            v = values.get(p['var'])
+            if v is None:
+                hi += w          # 未定项：下界取 0，上界取 1
+            else:
+                lo += w * float(v)
+                hi += w * float(v)
+        if hi - lo > 1e-9:
+            interval = (round(100.0 * lo, 2), round(100.0 * hi, 2))
+    detail = {
+        'opening_window_s': None if f['w_s'] is None else round(f['w_s'], 1),
+        'opening_window_rule': 'W = min(0.10×T, 300 s)',
+        'opening_window_teacher_utts': len(f['window_utts']),
+        'objectives': [{'code': o['code'], 'weight': o['weight'], 'a_j': o['grade']}
+                       for o in f['objectives']],
+        'checkpoints': [{'code': '%s/%s' % (c['objective_code'], c['code']),
+                         'weight': c['weight'], 'c_jk': c['grade']} for c in f['checkpoints']],
+        'segment_sums': {'R': round(f['R'], 1), 'O': round(f['O'], 1),
+                         'M': round(f['M'], 1), 'E': round(f['E'], 1)},
+        'auto_evidence': f['auto_evidence'],
+        'missing': f['missing'][:8],
+        'rule': 'U=Σ(w_j·a_j)/Σw_j；v_j=Σ(q_jk·c_jk)/Σq_jk；V=Σ(w_j·v_j)/Σw_j；F=R/(R+O+M)',
+    }
+    note = '由目标/检查点证据与聚焦时段计算：' + '、'.join(
+        '%s=%.3f' % (k, values[k]) for k in ('U', 'V', 'F') if k in values)
+    if f['auto_evidence']:
+        note += '；其中 %d 条等级来自自动判级（reviewer=auto）' % f['auto_evidence']
+    if bounds.get('F'):
+        note += '；M>0，F 有界 [%.3f, %.3f]，按规范只出区间' % bounds['F']
+    if interval:
+        note += '；未定项按界 0–1 出区间 [%.1f, %.1f]' % interval
+    return {'values': values, 'detail': detail, 'bounds': bounds,
+            'interval': interval, 'note': note}, None
 
 
 # ---------------- audio B6 ----------------
@@ -518,36 +631,279 @@ def calc_video_c1(sid, ind):
     return {'values': vals, 'detail': detail, 'note': '由转写规则生成候选，需人工抽检'}, None
 
 
-# ---------------- audio B2 声学诊断 ----------------
-def calc_audio_b2(sid, ind):
-    """B2 的自动部分只到「给复核定位」：F₀ 轨迹统计、有效浊音比例、相对半音参照。
+# ---------------- 评分单元（B2/B3/B4/B5/C1 的明细） ----------------
+# 这五项此前只能人直接填一个均值/比例（x），等于把「逐焦点」「逐单元」「逐听写批次」
+# 全留在纸面上：分算得出来，但回算不了、抽检不了。现在明细落 GradeUnit，
+# x 由明细汇总（source=system），没有明细就没有 x——不给人拍总数的口子。
+UNIT_KIND = {'B2': 'focus', 'B3': 'listening', 'B4': 'unit', 'B5': 'unit', 'C1': 'check'}
 
-    b_i 是"这个语义焦点听起来是否突出"，只能人回听判定——本地能量/自相关算不出
-    焦点是否落在预期位置。规范也写明音高、时长、声强只支撑复核、不直接折分。
+GRADE_VALUES = (0.0, 0.5, 1.0)
+
+
+def _num(v):
+    """库里取出来的数：空串/None/非数字一律当 None，不让 'None' 变成 0。"""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def grade_units(sid, code=None, kind=None):
+    """本场次的评分单元明细，按起时与编号排好（repo.list_ 没有 ORDER BY）。"""
+    rows = []
+    for u in repo.list_('GradeUnit', {'session_id': sid}, limit=2000):
+        if code and u.get('indicator_code') != code:
+            continue
+        if kind and u.get('kind') != kind:
+            continue
+        rows.append(u)
+    rows.sort(key=lambda r: (_num(r.get('start_s')) or 0.0, str(r.get('unit_code') or '')))
+    return rows
+
+
+def unit_counts(sid):
+    """{指标: 明细条数}：门禁与就绪度用，一次查询即可。"""
+    out = {}
+    for u in grade_units(sid):
+        code = u.get('indicator_code')
+        if code:
+            out[code] = out.get(code, 0) + 1
+    return out
+
+
+def _e_list(u):
+    """B5 的逐行为等级：逗号/空格分隔的 0/0.5/1。非法项跳过（保留合法项）。"""
+    txt = (u.get('e_json') or '').replace('，', ',').replace('；', ',').replace(';', ',')
+    out = []
+    for part in re.split(r'[,\s]+', txt):
+        if not part:
+            continue
+        v = _num(part)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def b2_facts(sid):
+    """B2：焦点等级均值 x = Σb_i/n。b_i 只能人回听给定，明细在 GradeUnit(focus)。"""
+    rows = [u for u in grade_units(sid, 'B2', 'focus') if _num(u.get('grade')) is not None]
+    n = len(rows)
+    s = sum(_num(u.get('grade')) for u in rows)
+    return {'n': n, 'sum': round(s, 4), 'x': (round(s / n, 6) if n else None),
+            'rows': [{'unit_code': u.get('unit_code'), 'start_s': u.get('start_s'),
+                      'end_s': u.get('end_s'), 'grade': _num(u.get('grade')),
+                      'note': u.get('note'), 'source': u.get('source')} for u in rows]}
+
+
+def b3_facts(sid):
+    """B3：正确辨认比 x = ΣC/ΣN，C = N − S − D（若直接给了 C 就用给的）。
+
+    插入词 I 不参与 x，只单列（规范：插入词单列，算的是"参考词里认对了多少"）。
     """
+    rows, N, S, D, I, C = [], 0, 0, 0, 0, 0
+    skipped = 0
+    for u in grade_units(sid, 'B3', 'listening'):
+        nr = _num(u.get('n_ref'))
+        if nr is None or nr <= 0:
+            skipped += 1
+            continue
+        nr = int(nr)
+        s = int(_num(u.get('n_sub')) or 0)
+        d = int(_num(u.get('n_del')) or 0)
+        i = int(_num(u.get('n_ins')) or 0)
+        c = _num(u.get('n_correct'))
+        c = int(c) if c is not None else (nr - s - d)
+        c = max(0, min(nr, c))
+        N += nr
+        S += s
+        D += d
+        I += i
+        C += c
+        rows.append({'unit_code': u.get('unit_code'), 'listener': u.get('note'),
+                     'source': u.get('source'),
+                     'N': nr, 'C': c, 'S': s, 'D': d, 'I': i,
+                     'x': round(c / nr, 4) if nr else None})
+    return {'n': len(rows), 'N': N, 'C': C, 'S': S, 'D': D, 'I': I,
+            'x': (round(C / N, 6) if N > 0 else None), 'rows': rows, 'skipped': skipped}
+
+
+def b4_facts(sid):
+    """B4：语义单元等级均值 x = Σf_i/n。D_rep 是诊断量，不进 x。"""
+    rows = [u for u in grade_units(sid, 'B4', 'unit') if _num(u.get('grade')) is not None]
+    n = len(rows)
+    s = sum(_num(u.get('grade')) for u in rows)
+    units = []
+    for u in rows:
+        e = _e_list(u)
+        units.append({'unit_code': u.get('unit_code'), 'source': u.get('source'),
+                      'start_s': u.get('start_s'),
+                      'end_s': u.get('end_s'), 'grade': _num(u.get('grade')),
+                      'note': u.get('note'), 'behaviors': e})
+    return {'n': n, 'sum': round(s, 4), 'x': (round(s / n, 6) if n else None), 'rows': units}
+
+
+def b5_facts(sid):
+    """B5：每个讲解单元 z_i = Σ_h e_ih / m_i，再跨单元等权 x = Σz_i/n。
+
+    m_i 是「适用口头行为数」：没登记 m_i 或没给行为等级，这个单元就不算进 n，
+    单独计 insufficient——B5 的门禁（G-AU-B5-1）靠的就是这件事。
+    """
+    units, zs, insufficient = [], [], 0
+    for u in grade_units(sid, 'B5', 'unit'):
+        e = _e_list(u)
+        m = _num(u.get('m_i'))
+        if m is None:
+            m = len(e)
+        m = int(m) if m else 0
+        if m <= 0 or not e:
+            insufficient += 1
+            units.append({'unit_code': u.get('unit_code'), 'm_i': m, 'behaviors': e,
+                          'source': u.get('source'),
+                          'z_i': None, 'skip': '缺适用行为数或行为等级'})
+            continue
+        used = e[:m]
+        z = sum(used) / float(m)
+        zs.append(z)
+        units.append({'unit_code': u.get('unit_code'), 'source': u.get('source'),
+                      'start_s': u.get('start_s'),
+                      'end_s': u.get('end_s'), 'm_i': m, 'behaviors': used,
+                      'z_i': round(z, 4), 'skip': None})
+    n = len(zs)
+    return {'n': n, 'sum': round(sum(zs), 4),
+            'x': (round(sum(zs) / n, 6) if n else None),
+            'insufficient': insufficient, 'rows': units}
+
+
+def c1_facts(sid):
+    """C1 核查：候选数 N_cand、确认数 N_conf；状态由这两个数推，不再要人填字符串。
+
+    权重 0、不参与合成（AX11），但它必须录得进去——否则「核查过没有」永远无从判断。
+    """
+    rows = []
+    N_cand = N_conf = 0
+    for u in grade_units(sid, 'C1', 'check'):
+        c = int(_num(u.get('n_ref')) or 0)
+        k = int(_num(u.get('n_correct')) or 0)
+        N_cand += c
+        N_conf += k
+        rows.append({'unit_code': u.get('unit_code'), 'N_cand': c, 'N_conf': k,
+                     'source': u.get('source'),
+                     'status': _c1_status(c, k), 'note': u.get('note')})
+    status = _c1_status(N_cand, N_conf)
+    return {'N_cand': N_cand, 'N_conf': N_conf, 'status': status, 'rows': rows,
+            'reviewed': status in ('review_displayed', 'no_data')}
+
+
+def _c1_status(cand, conf):
+    if cand <= 0:
+        return 'no_data'
+    if conf >= cand:
+        return 'review_displayed'
+    return 'pending_review'
+
+
+# ---------------- audio B2 声学诊断 + 焦点汇总 ----------------
+def calc_audio_b2(sid, ind):
+    """B2：声学层给复核定位（F₀ 轨迹、浊音比例、相对半音），x 由焦点明细汇总。
+
+    b_i 按修订版规范 §五 由 `indicators/auto_b` 自动判定（句式/课件词定焦点 +
+    句内 F0/声强找突出峰），结果写成 GradeUnit(source=auto)；F0 统计量仍留在 detail
+    里供复核定位。人工改任意一行并保存后，自动步骤不再覆盖（source 变 manual）。
+    """
+    f = b2_facts(sid)
     ana = audio_analysis(sid)
-    if not ana:
-        return None, '缺少 VAD/F0 产物，先跑音频预处理'
-    f = ana.get('f0') or {}
-    if not f.get('ref_hz'):
-        return None, 'F0 跟踪失败（有效浊音帧不足），无法给出复核参照'
-    import math
-    p_ref = f.get('ref_hz')
-    detail = {'ref_hz': p_ref, 'voiced_ratio': f.get('voiced_ratio'),
-              'p10_hz': f.get('p10_hz'), 'p90_hz': f.get('p90_hz'),
-              'semitone_span': round(12 * math.log2((f.get('p90_hz') or p_ref) / p_ref), 1),
-              'note': 'F_ref 取同场可用基频中位数；b_i 需人工回听语义焦点后给定，本层只给声学参照'}
-    return {'values': {}, 'detail': detail,
-            'note': 'F0 参照 %.1f Hz（有效浊音 %.0f%%），仅供复核定位，不自动定等级'
-                    % (p_ref, (f.get('voiced_ratio') or 0) * 100)}, None
+    detail = {'units': f['n'], 'rows': f['rows'], 'x': f['x'],
+              'units_auto': len([r for r in f['rows'] if (r.get('source') or '') == 'auto'])}
+    acc = {}
+    if ana and (ana.get('f0') or {}).get('ref_hz'):
+        import math
+        f0 = ana['f0']
+        p_ref = f0.get('ref_hz')
+        acc = {'ref_hz': p_ref, 'voiced_ratio': f0.get('voiced_ratio'),
+               'p10_hz': f0.get('p10_hz'), 'p90_hz': f0.get('p90_hz'),
+               'semitone_span': round(12 * math.log2((f0.get('p90_hz') or p_ref) / p_ref), 1)}
+    detail['acoustic'] = acc or None
+    if f['x'] is None:
+        if not ana:
+            return None, '缺少 VAD/F0 产物，先跑音频预处理；焦点等级也还没登记（B2 明细为空）'
+        if not acc:
+            return None, 'F0 跟踪失败（有效浊音帧不足），无法给出复核参照；B2 明细也为空'
+        return {'values': {}, 'detail': detail,
+                'note': 'F0 参照 %.1f Hz（有效浊音 %.0f%%），仅供复核定位；焦点等级未登记'
+                        % (acc['ref_hz'], (acc.get('voiced_ratio') or 0) * 100)}, None
+    note = 'x 由 %d 个焦点的等级均值汇总（明细见 B2 表）' % f['n']
+    if acc:
+        note += '；F0 参照 %.1f Hz' % acc['ref_hz']
+    return {'values': {'x': f['x']}, 'detail': detail, 'note': note}, None
+
+
+# ---------------- audio B3 听写汇总 ----------------
+def calc_audio_b3(sid, ind):
+    f = b3_facts(sid)
+    detail = {'units': f['n'], 'N': f['N'], 'C': f['C'], 'S': f['S'], 'D': f['D'],
+              'I': f['I'], 'rows': f['rows'], 'x': f['x'], 'skipped': f['skipped'],
+              'units_auto': len([r for r in f['rows'] if (r.get('source') or '') == 'auto']),
+              'rule': 'x = ΣC/ΣN，C = N − S − D；插入词单列、不进分子'}
+    if f['x'] is None:
+        return {'values': {}, 'detail': detail,
+                'note': '没有可用的听写批次：B3 正式分需独立听者听写；导入听写稿或第二份转写后系统可自动比对'}, None
+    return {'values': {'x': f['x']}, 'detail': detail,
+            'note': 'x=%0.4f，由 %d 个听写批次汇总（ΣC/ΣN = %d/%d）'
+                    % (f['x'], f['n'], f['C'], f['N'])}, None
+
+
+# ---------------- audio B4 诊断 + 单元汇总 ----------------
+def calc_audio_b4_diag(sid, ind):
+    """B4：D_rep 是诊断量；x 来自 GradeUnit(unit) 的单元等级均值。"""
+    f = b4_facts(sid)
+    utts = [u for u in transcript_utterances(sid) if u.get('speaker_role') == 'teacher']
+    diag = {'D_rep': None, 'J': None, 'N': None,
+            'note': '妨碍事件频率仅作诊断，不计分；f_i 按规范 §七 自动判定（可改）'}
+    if utts:
+        n = sum(han_count(u.get('text')) for u in utts)
+        rep = 0
+        for u in utts:
+            t = u.get('text') or ''
+            for m in re.finditer(r'(.{2,6})\1', t):
+                rep += 1
+        rep += len(re.findall(r'(呃|嗯|这个这个|就是说)', ' '.join(u.get('text') or '' for u in utts)))
+        diag.update({'D_rep': round(100.0 * rep / n, 2) if n else None, 'J': rep, 'N': n})
+    detail = {'units': f['n'], 'rows': f['rows'], 'x': f['x'], 'diag': diag,
+              'units_auto': len([r for r in f['rows'] if (r.get('source') or '') == 'auto'])}
+    if f['x'] is None:
+        return {'values': {}, 'detail': detail,
+                'note': '诊断量 D_rep=%s；语义单元等级未登记（B4 明细为空）' % diag['D_rep']}, None
+    return {'values': {'x': f['x']}, 'detail': detail,
+            'note': 'x 由 %d 个语义单元的等级均值汇总；D_rep=%s 仅作诊断'
+                    % (f['n'], diag['D_rep'])}, None
+
+
+# ---------------- audio B5 讲解单元汇总 ----------------
+def calc_audio_b5(sid, ind):
+    f = b5_facts(sid)
+    detail = {'units': f['n'], 'rows': f['rows'], 'x': f['x'],
+              'insufficient': f['insufficient'],
+              'units_auto': len([r for r in f['rows'] if (r.get('source') or '') == 'auto']),
+              'rule': 'z_i = Σ_h e_ih/m_i；x = Σz_i/n；缺 m_i 或行为等级的单元不进 n'}
+    if f['x'] is None:
+        return {'values': {}, 'detail': detail,
+                'note': '讲解单元未登记或适用行为未知（B5 明细为空）'}, None
+    note = 'x 由 %d 个讲解单元的 z_i 等权汇总' % f['n']
+    if f['insufficient']:
+        note += '；另有 %d 个单元缺适用行为数，未计入' % f['insufficient']
+    return {'values': {'x': f['x']}, 'detail': detail, 'note': note}, None
 
 
 AUTO = {
     ('audio', 'A'): calc_audio_a,
     ('audio', 'B1'): calc_audio_b1,
     ('audio', 'B2'): calc_audio_b2,
-    ('audio', 'B6'): calc_audio_b6,
+    ('audio', 'B3'): calc_audio_b3,
     ('audio', 'B4'): calc_audio_b4_diag,
+    ('audio', 'B5'): calc_audio_b5,
+    ('audio', 'B6'): calc_audio_b6,
     ('video', 'C1'): calc_video_c1,
 }
 
@@ -556,8 +912,12 @@ AUTO = {
 # B2 的 F0 参照、B4 的妨碍事件频率也只是系统算的，但它们不进 values（不计分），
 # 所以不在这里；A 的 U/V 由 a_j、c_jk 汇总，F 是人按互斥时段录的，故只锁 U、V。
 AUTO_VARS = {
-    ('audio', 'A'): ('U', 'V'),
+    ('audio', 'A'): ('U', 'V', 'F'),
     ('audio', 'B1'): ('x',),
+    ('audio', 'B2'): ('x',),
+    ('audio', 'B3'): ('x',),
+    ('audio', 'B4'): ('x',),
+    ('audio', 'B5'): ('x',),
     ('audio', 'B6'): ('x',),
 }
 

@@ -33,7 +33,11 @@ OntoEval · 本体驱动的培训教学质量评价系统
   停止服务：双击「停止服务.bat」
 
   说明：如果机器没装 Python 也没关系，项目自带嵌入式 Python（runtime\python）。
-        如果提示 MySQL 连不上，先跑：python backend\tools\mysql_ctl.py start
+        MySQL 由启动器**自动拉起**：控制台会出现「MySQL 未就绪，尝试自动启动」，
+        接着逐行打印 basedir / datadir / 启动 mysqld / 库账号，最多等 90 秒。
+        这一步不会静默卡住——没有输出就是真的没在跑，可另开窗口执行
+        python backend\tools\mysql_ctl.py status 查端口与路径。
+        若仍失败，启动器会直接弹窗说明原因并给出修法，而不是"起来一个空页面"。
 
 
 三、从零准备数据（第一次用）
@@ -175,7 +179,7 @@ OntoEval · 本体驱动的培训教学质量评价系统
 七、目录速查
 ------------
   conf\ontology\     本体与指标方案（唯一权威，改这里不改代码）
-  backend\           服务端（59 个接口、折分引擎、预处理、公库仓储）
+  backend\           服务端（60 个接口、折分引擎、预处理、公库仓储）
   frontend\          界面（原生 HTML/CSS/JS，12 个页面）
   docs\              项目文档 8 篇（建议先从 docs\03 看指标对照）
   data\media\        原片/入库副本
