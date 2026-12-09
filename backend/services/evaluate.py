@@ -18,8 +18,55 @@ from ontology import loader
 # 只有「能从已落库事实判定」的门禁才自动判，其余由复核人勾选（InputValue var=gate:<code>）
 AUTO_GATES = {
     'G-AU-A2': lambda ctx: not ctx['objective_approved'],
+    # A 的三条门禁都是事实判断：目标未批准（AX14）、三维未全部定值、互斥时段重叠（AX09）
+    'G-AU-A1': lambda ctx: (ctx.get('domain') == 'audio' and ctx.get('code') == 'A'
+                            and not ctx.get('a_all_fixed', True)),
+    'G-AU-A3': lambda ctx: bool(ctx.get('a_overlap')),
     'G-AU-B1-1': lambda ctx: not ctx['paramset_frozen'],
+    # B5 的「课前登记」终于成了事实：没有讲解单元登记（GradeUnit）就拦，不再靠人自觉勾选。
+    # 规范原文就是「单元未登记或适用行为未知 → 不出分」，所以这里判 block_score。
+    # 规范算例把 x 直接当输入传进来（source=spec），那条路径不经过明细，不能拦。
+    'G-AU-B5-1': lambda ctx: (ctx.get('domain') == 'audio' and ctx.get('code') == 'B5'
+                              and ctx.get('values', {}).get('x') is None
+                              and not (ctx.get('unit_counts') or {}).get('B5')),
 }
+
+
+def _focus_overlap(segments):
+    """A 的聚焦时段（focus / R|O|M）是否有重叠；AX09 的口径，重叠即拒绝出分。"""
+    rows = [s for s in (segments or [])
+            if s.get('dimension') == 'focus' and s.get('label') in ('R', 'O', 'M')
+            and s.get('start_s') is not None and s.get('end_s') is not None]
+    rows.sort(key=lambda s: float(s['start_s']))
+    reach, prev = None, None
+    for s in rows:
+        start, end = float(s['start_s']), float(s['end_s'])
+        if reach is not None and start < reach - 1e-6:
+            return {'first': '%s(%s→%s)' % (prev.get('label'), prev.get('start_s'), prev.get('end_s')),
+                    'second': '%s(%s→%s)' % (s.get('label'), s.get('start_s'), s.get('end_s'))}
+        if reach is None or end > reach:
+            reach, prev = end, s
+    return None
+
+
+def _combo_bounds(values, parts, drops, bounds):
+    """线性合成的上下界：已定值的子变量取点，有界取区间，缺值返回 None。
+
+    A 的 F=R/(R+O+M) 在 M>0 时只有上下界（[R/E, R/(R+O)]），规范要求这种情形
+    只出区间、不给点分——所以区间必须由这里算，而不是把 F 折成一个假点值。
+    """
+    used = [p for p in parts if p['var'] not in set(drops or [])]
+    total_w = sum(float(p['w']) for p in used) or 1.0
+    lo = hi = 0.0
+    for p in used:
+        v = values.get(p['var'])
+        if v is None:
+            return None
+        rng = (bounds or {}).get(p['var'])
+        l, h = (float(v), float(v)) if not rng else (float(rng[0]), float(rng[1]))
+        lo += float(p['w']) * l
+        hi += float(p['w']) * h
+    return lo / total_w, hi / total_w
 
 
 # ---------------- 上下文 ----------------
@@ -72,7 +119,9 @@ def _ctx(sid, domain):
     return {'objective_approved': approved, 'objective_count': len(objs),
             'paramset_frozen': bool(ps and ps.get('frozen')), 'paramset_version': pv,
             'paramset_id': (ps or {}).get('id'),
-            'paramset_payload': (ps or {}).get('payload') or {}}
+            'paramset_payload': (ps or {}).get('payload') or {},
+            # A 的互斥时段重叠（AX09）要靠它判，别在门禁里再查一次库
+            'segments': repo.list_('Segment', {'session_id': sid}, limit=500)}
 
 
 def _apply_overrides(domain, code, ind, payload):
@@ -124,10 +173,41 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
                 sources.pop(k, None)
     flags = _flags(sid, domain, code)
     detail, notes, auto_interval = {}, [], None
+    auto_bounds = {}
+
+    # 「系统量」不接受人工值：A 的 U/V 由证据唯一决定，库里若残留手填的 U/V
+    # （旧版本允许直接填比值），它会盖过证据链，让界面上的只读值变成摆设。
+    # 规范算例走 overrides（source=spec），不受这条影响。
+    for var in calculators.AUTO_VARS.get((domain, code), ()):
+        if sources.get(var) == 'manual':
+            values.pop(var, None)
+            sources.pop(var, None)
+    # A 的三个合成量都是派生值：每次从证据与时段重算。留着上一轮的 system 值会把
+    # 「时段撤掉后 F 还是 1.0」这种旧结果一直粘住，而界面还写着这是系统算的。
+    if (domain, code) == ('audio', 'A'):
+        for k in ('U', 'V', 'F'):
+            if sources.get(k) == 'system':
+                values.pop(k, None)
+                sources.pop(k, None)
+    # A 的 F 也是系统量（由 R/O/M 时段汇总），手填值一律丢弃：见 AUTO_VARS。
+
+    # 时段撤掉以后，上一轮由时段算出的 system F 没有来源了：顺手清掉。
+    # 不清的话，面板上会留一个"系统算的 F"，而它已经不参与任何计算。
+    if persist_auto and (domain, code) == ('audio', 'A'):
+        try:
+            if not calculators.has_focus_segments(sid):
+                for r in db.rows('SELECT id FROM e_input_value WHERE session_id=%s '
+                                 'AND domain=%s AND indicator_code=%s AND var=%s '
+                                 'AND source=%s AND deleted_at IS NULL',
+                                 (sid, domain, code, 'F', 'system')):
+                    repo.delete('InputValue', r['id'], actor='engine')
+        except Exception:
+            pass
 
     impl = ind.get('impl', {})
     state = impl.get('state')
     family = ind.get('family')
+    parts = ind.get('parts') or []
 
     # 1) 自动取数（仅补空缺，人工优先）
     auto_msg = None
@@ -143,6 +223,11 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
                     sources[k] = 'system'
                     if persist_auto:
                         _save_input(sid, domain, code, k, v, 'system', auto.get('note'))
+            if auto.get('bounds'):
+                # 人工录入把某个维度定成点值时，自动取数的区间不再适用：
+                # 人工值优先于自动值，也包括"它是不是有界"这件事。
+                auto_bounds = {k: v for k, v in auto['bounds'].items()
+                               if sources.get(k) == 'system'}
             if auto.get('detail'):
                 detail['auto'] = auto['detail']
             if auto.get('interval'):
@@ -151,16 +236,29 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
                 notes.append(auto['note'])
 
     # 2) 门禁
+    # A 的「三维未全部定值」是事实（有子变量缺值或落在区间上），不是人工勾选；
+    # 互斥重叠（AX09）同样由 R/O/M 时段自动判。自动门禁以事实为准，不采信界面残留下的勾选。
+    all_fixed = all(
+        values.get(p['var']) is not None and
+        (p['var'] not in auto_bounds or
+         abs(float(auto_bounds[p['var']][1]) - float(auto_bounds[p['var']][0])) < 1e-12)
+        for p in parts) if parts else True
+    need_overlap = any(g.get('code') == 'G-AU-A3' for g in ind.get('gates') or [])
+    gate_ctx = dict(ctx, domain=domain, code=code, values=values, bounds=auto_bounds,
+                    a_all_fixed=all_fixed,
+                    a_overlap=_focus_overlap(ctx.get('segments')) if need_overlap else None,
+                    unit_counts=calculators.unit_counts(sid) if domain == 'audio' else {})
+
     drops, mode, gate_state, gate_notes = [], None, 'pass', []
     for g in ind.get('gates') or []:
         hit = False
         chk = AUTO_GATES.get(g['code'])
         if chk:
             try:
-                hit = chk(ctx)
+                hit = chk(gate_ctx)
             except Exception:
                 hit = False
-        if not hit and flags.get('gate:' + g['code']):
+        if not hit and not g.get('auto') and flags.get('gate:' + g['code']):
             hit = True
         if not hit:
             continue
@@ -183,12 +281,22 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
     parts = ind.get('parts') or []
 
     if family == 'check':
-        status = (values.get('status') if values.get('status') is not None else None)
-        cand = values.get('N_cand'); conf = values.get('N_conf')
-        detail['check'] = {'N_cand': cand, 'N_conf': conf,
-                           'status': 'pending_review' if (cand or 0) > 0 else 'no_data'}
-        avail = 'pending_review' if (cand or 0) > 0 else 'not_observed'
-        empty = None if avail == 'pending_review' else '尚未登记候选事件与裁定结论'
+        # C1 的候选/确认数来自 GradeUnit(kind=check)：以前 elements 为空，
+        # 界面根本不生成输入框，于是「核查过没有」永远是空——这不是留白，是录不进去。
+        f = calculators.c1_facts(sid) if domain == 'audio' else {'N_cand': None, 'N_conf': None,
+                                                                'status': 'no_data', 'rows': []}
+        cand, conf = f.get('N_cand'), f.get('N_conf')
+        detail['check'] = {'N_cand': cand, 'N_conf': conf, 'status': f.get('status'),
+                           'rows': f.get('rows') or []}
+        # pending_review 同样是「没有分数」的状态：AX03 要求 score 为空就必须给出
+        # empty_reason（曾经这里留 None，公理校验立刻报「C1 空分却没有说明」）。
+        if (cand or 0) > 0:
+            avail = 'pending_review'
+            empty = ('待复核：命中 %s 个候选事件、已确认 %s 个，需回听语境裁定'
+                     '（权重 0，不进总分）' % (_fmt(cand, 0), _fmt(conf, 0)))
+        else:
+            avail = 'not_observed'
+            empty = '尚未登记候选事件与裁定结论'
         unit = '事件'
         raw = cand
         detail['note'] = '核查项不参与权重、不阻断评分（AX11）；检测到候选即转人工审核'
@@ -224,10 +332,20 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
                 if pend:
                     empty += '；已判定的目标/检查点等级已按权重汇总，仍有 %d 项待判' % pend
         else:
-            score = sc
-            avail = 'scored'
             raw = d.get('x')
             unit = 'ratio'
+            # 线性合成的子变量可能是有界的（音频 A 的 F=R/E，M>0 时 [R/E, R/(R+O)]）。
+            # 有界就按上下界出区间，不给点分——这是规范对 A 的硬要求。
+            rng = _combo_bounds(values, parts, drops, auto_bounds) if family == 'linear_combo' else None
+            if rng and rng[1] - rng[0] > 1e-9:
+                avail = 'interval'
+                interval = (round(100.0 * rng[0], 1), round(100.0 * rng[1], 1))
+                empty = 'F 维有界（M>0）：只出区间，不给点分'
+                detail['interval'] = {'lo': round(100.0 * rng[0], 2), 'hi': round(100.0 * rng[1], 2),
+                                      'why': 'F 有界（M>0）'}
+            else:
+                score = sc
+                avail = 'scored'
     elif family in ('trapezoid',):
         v = values.get(parts[0]['var']) if parts else None
         if v is None:
@@ -249,7 +367,10 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
     elif family == 'grade_mean':
         v = values.get(parts[0]['var']) if parts else None
         if v is None:
-            empty = '缺少等级均值（需人工逐单元/逐焦点判定）'
+            # B2/B4/B5 的 x 由评分明细（GradeUnit）汇总，不再靠人填一个均值；
+            # 一键流程会自动判定，判不出焦点或单元不足时才留空——这里要写清是哪一步缺。
+            empty = ('缺少评分明细（%s）：x 由逐单元判定的明细汇总，'
+                     '一键流程会自动判定；判不出焦点或单元不足时如实留空' % ind.get('code'))
         else:
             score, det, _ = families.grade_mean([v])
             detail['grade'] = det
@@ -257,7 +378,11 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
     elif family in ('ratio', 'ratio_interval'):
         v = values.get(parts[0]['var']) if parts else None
         if v is None:
-            empty = '缺少比例值（分子/分母未登记）'
+            if ind.get('code') == 'B3':
+                empty = ('B3 的正式分明细未登记：须由目标听者按 S/D/I 逐单元判定；'
+                         '系统只在有两份已核对转写时才做带 proxy 标记的代理')
+            else:
+                empty = '缺少比例值（分子/分母未登记）'
         else:
             score, raw, unit = round(100.0 * v, 2), v, 'ratio'
             avail = 'scored'
@@ -278,10 +403,21 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
         empty = '未知计算族 %s' % family
 
     if mode == 'interval' and avail == 'scored':
+        # 门禁要求只出区间：有上下界就用；没有就如实说"上下界未给出"，
+        # 不再伪造一个 [score, score] 的零宽区间。
+        rng = _combo_bounds(values, parts, drops, auto_bounds) if family == 'linear_combo' else None
         avail = 'interval'
-        interval = (round(score, 1), round(score, 1))
-        empty = '按规范只出区间，不给点分'
         score = None
+        if rng and rng[1] - rng[0] > 1e-9:
+            interval = (round(100.0 * rng[0], 1), round(100.0 * rng[1], 1))
+            empty = '按规范只出区间（有界），不给点分'
+        else:
+            interval = None
+            empty = '按规范只出区间，但上下界未给出：' + (gate_notes[0] if gate_notes else '')
+
+    if avail != 'scored' and empty and family == 'linear_combo' and \
+            (detail.get('auto', {}) or {}).get('missing'):
+        empty += '；自动取数缺：' + '、'.join(detail['auto']['missing'][:5])
 
     # 封顶类约束（A2：负向体态占比超限则 S 封顶）
     for cap in ind.get('caps') or []:
@@ -322,10 +458,17 @@ def compute_one(sid, ind, ctx, persist_auto=True, overrides=None, ignore_inputs=
 
 
 def _pending_grades(auto):
-    """取数器报的「还没判等级」项数（A 的 a_j/c_jk）。没有就返回 0。"""
+    """取数器报的「还没判等级」项数（A 的 a_j/c_jk）。没有就返回 0。
+
+    取数器的 `missing` 有两种形状：旧的按 {a:[], c:[]} 分组，新的由 audio_a_facts
+    给成一维字符串列表（每个字符串就是一项缺失）。两种都要认，否则界面会显示
+    「0 项待判」而实际有十几项没判。
+    """
     if not isinstance(auto, dict):
         return 0
     miss = auto.get('missing')
+    if isinstance(miss, (list, tuple)):
+        return len(miss)
     n = len((miss or {}).get('a') or []) if isinstance(miss, dict) else 0
     for row in auto.get('objectives') or []:
         if isinstance(row, dict):
@@ -415,6 +558,15 @@ def verdict(ind, row, scheme=None, domain=None):
             txt += '；按权重 %s 计入 %s，本项贡献 %s 分' % (_fmt(weight, 2), field, _fmt(weight * score, 1))
         else:
             txt += '；权重为 0，不计入 %s' % field
+        # B2–B5 的 x 由评分单元明细汇总：把"几条明细"写出来，
+        # 否则界面只有一个 0.833，看不出它是三个单元还是一百个单元来的。
+        units = (det.get('auto') or {}).get('units')
+        if units:
+            na = int((det.get('auto') or {}).get('units_auto') or 0)
+            txt += '；x 由 %d 条评分单元明细汇总' % int(units)
+            if na:
+                txt += ('（其中 %d 条为系统按规则基线自动判定，可逐条改后保存为人工）' % na
+                        if na < int(units) else '（全部为系统按规则基线自动判定，可逐条改后保存为人工）')
         if det.get('scale_demo'):
             txt += '（折点为演示标定值，正式试点须按同语言同课型样本校准后冻结，未校准时本项只报连续量）'
     elif avail == 'interval':
@@ -426,7 +578,15 @@ def verdict(ind, row, scheme=None, domain=None):
     else:
         word = AVAIL_WORD.get(avail) or '缺测'
         txt = '%s：%s' % (word, reason or '没有可用证据')
-        if avail == 'not_applicable':
+        chk = det.get('check') or {}
+        if avail == 'pending_review' and chk.get('N_cand'):
+            txt = ('待复核：命中 %s 个候选事件、已确认 %s 个（状态 %s），'
+                   '需回听语境裁定；权重 0，不进总分'
+                   % (_fmt(chk.get('N_cand'), 0), _fmt(chk.get('N_conf'), 0),
+                      chk.get('status') or 'pending_review'))
+        elif avail == 'not_applicable':
+            txt += '；本项不从其它指标借分'
+        elif weight:
             txt += '；本项不从其它指标借分'
         elif weight:
             txt += '；权重 %s 按缺测处理，不计入 %s（不补零、不摊权）' % (_fmt(weight, 2), field)
@@ -444,14 +604,16 @@ def verdict(ind, row, scheme=None, domain=None):
 def annotate(rows):
     """给库里捞出来的指标结果补上名称与中文评价（不改库，只改返回的副本）。
 
-    顺手按方案里的指标顺序排一遍：库里是插入顺序，读出来可能倒着，
-    界面上「B1 在前、A 在后」会让人以为指标编号乱了。
+    排序分两级：**先按域分组，再按方案里的指标顺序**。以前只按方案序号排，
+    音频 A 与视频 A2 都是 0，于是「音频 A、视频 A2、音频 B1、视频 A5…」交错出现，
+    一眼看去像是域串了（2026-12-08 实测截图确认）。同域内仍按方案顺序。
     """
     onto = loader.get()
     order = {}
     for d, sch in (getattr(onto, 'schemes', None) or {}).items():
         for idx, ind in enumerate(sch.get('indicators') or []):
             order[(d, ind.get('code'))] = idx
+    rank = {'audio': 0, 'video': 1}
     out = []
     for row in rows or []:
         r = dict(row)
@@ -472,7 +634,9 @@ def annotate(rows):
         except Exception:
             r['comment'] = r.get('empty_reason') or ''
         out.append(r)
-    out.sort(key=lambda x: order.get((x.get('domain'), x.get('indicator_code')), 999))
+    out.sort(key=lambda x: (rank.get(x.get('domain'), 9),
+                            order.get((x.get('domain'), x.get('indicator_code')), 999),
+                            x.get('indicator_code') or ''))
     return out
 
 
@@ -603,6 +767,8 @@ def evaluate_session(sid, domain, actor=None, persist=True, evaluation_code=None
     sess = repo.get('Session', sid)
     if not sess:
         raise not_found('场次不存在：%s' % sid)
+    # 评价必须读最新转写：把就绪度那层几秒的短缓存清掉，免得刚核对完就按旧句算分。
+    calculators.clear_utterance_cache(sid)
     scheme = onto.scheme(domain)
     ctx = _ctx(sid, domain)
     # 只给对账用：把「演示标定」作为一次性 ctx 注入（如 B1 的梯形折点），
@@ -875,29 +1041,39 @@ def readiness(sid, domain):
     out = []
     for ind in scheme['indicators']:
         code = ind['code']
-        values, _ = _values(sid, domain, code)
+        values, vsrc = _values(sid, domain, code)
         parts = [p['var'] for p in (ind.get('parts') or [])]
-        # A 的判定粒度比 U/V/F 细：规范要逐目标判 a_j、逐检查点判 c_jk，界面得给出
-        # 这些输入框，否则人只能自己在纸面上算完再填 U/V。这些 var 不参与 compose，
-        # 只由 calc_audio_a 汇总成 U、V。
-        extra_parts = []
-        if (domain, code) == ('audio', 'A'):
-            try:
-                extra_parts = calculators.a_grade_vars(sid)
-            except Exception:
-                extra_parts = []
-        parts = parts + [p['var'] for p in extra_parts]
-        # 哪些变量是「系统算出来的」——前端据此把输入框换成只读值块，
-        # 否则人会以为 271.28 字/分可以随手改，改完还以为是自己算的。
+        # A 的 a_j/c_jk 已经改成「证据驱动」（Evidence.grade，走 /audio/a/grades 与
+        # /audio/a/auto），不再是 InputValue 上的输入框；这里只留 U/V/F 三个合成量，
+        # 免得界面上出现一批填了也不参与计算的假输入。
         auto_vars = tuple(calculators.AUTO_VARS.get((domain, code), ()))
+        # 系统量只认 system：库里若残留旧版本手填的 x（B2–B5 曾经允许直接填均值），
+        # 界面会把它显示成"系统计算"的只读值，而算的时候又不采信——显示与计算必须一致。
+        for var in auto_vars:
+            if vsrc.get(var) != 'system':
+                values.pop(var, None)
         missing = [p for p in parts if values.get(p) is None]
         auto_ok = False
+        got = {}
         if (domain, code) in calculators.AUTO:
             try:
                 a, _m = calculators.auto_compute(domain, code, sid, ind)
-                auto_ok = bool(a and a.get('values'))
+                got = (a or {}).get('values') or {}
+                # A 只有 U、V 都在才算「可自动」：只剩 F 说明等级还没判，
+                # 报「可自动」会把人送进一次注定缺测的评价。
+                if (domain, code) == ('audio', 'A'):
+                    auto_ok = all(k in got for k in ('U', 'V'))
+                else:
+                    auto_ok = bool(got)
             except Exception:
                 auto_ok = False
+        # 「缺」只说真缺：已经被自动取数填上的量不该再列出来，
+        # 否则卡片上 U=0.0、V=1 摆着，下面却写「缺：U、V、F」，自相矛盾。
+        if got:
+            missing = [p for p in missing if p not in got]
+        # 这里只回答「现在能不能算」，不替用户先跑一遍自动判级：那要读全篇转写与课件，
+        # 一个 2 h 50 min 的场次要 5 s 以上，就绪度是每次开页都调的接口，扛不住。
+        # 缺等级时如实报 need_input，A 卡上的「自动判级」按钮按需再跑。
         if ind.get('family') == 'check':
             state = 'ready'
         elif not missing:
@@ -914,16 +1090,14 @@ def readiness(sid, domain):
                     'impl_reason': ind.get('impl', {}).get('reason'),
                     'formula': ind.get('formula'),
                     'gates': [{'code': g['code'], 'when': g.get('when'), 'effect': g.get('effect'),
-                               'reason': g.get('reason'), 'drop_parts': g.get('drop_parts')}
+                               'reason': g.get('reason'), 'drop_parts': g.get('drop_parts'),
+                               'auto': bool(g.get('auto'))}
                               for g in (ind.get('gates') or [])],
                     'parts': ([{'var': p['var'], 'label': p.get('label'), 'unit': p.get('unit'),
                                 'w': p.get('w'), 'auto': p['var'] in auto_vars}
                                for p in (ind.get('parts') or [])] +
                               [{'var': c['var'], 'label': '封顶判据 ' + c.get('reason', ''), 'unit': 'ratio',
-                                'w': 0, 'auto': True} for c in (ind.get('caps') or [])] +
-                              [{'var': p['var'], 'label': p['label'], 'unit': p.get('unit'),
-                                'w': round(p.get('w') or 0, 3), 'grade': True, 'auto': False}
-                               for p in extra_parts]),
+                                'w': 0, 'auto': True} for c in (ind.get('caps') or [])]),
                     'auto_vars': list(auto_vars),
                     'missing': missing, 'state': state, 'auto': auto_ok})
     return {'domain': domain, 'scheme_version': scheme['scheme_version'],

@@ -650,27 +650,52 @@ def _course():
     return row
 
 
+def _feed_audio_a(sid):
+    """A 的输入是证据与时段，不是 U/V/F 三个数：冒烟也走同一条路。"""
+    v = need(http('GET', '/api/sessions/%s/audio/a' % sid)[1])
+    objs = v.get('objectives') or []
+    items = []
+    for o in objs:
+        items.append({'target_kind': 'objective', 'target_id': o['id'], 'grade': 1.0,
+                      'start_s': 0, 'end_s': 60})
+        for k in (o.get('checkpoints') or []):
+            items.append({'target_kind': 'checkpoint', 'target_id': k['id'], 'grade': 1.0,
+                          'start_s': 0, 'end_s': 60})
+    if items:
+        http('POST', '/api/sessions/%s/audio/a/grades' % sid, {'items': items})
+    http('POST', '/api/sessions/%s/audio/a/segments' % sid,
+         {'segments': [{'label': 'R', 'start_s': 0, 'end_s': 420},
+                       {'label': 'O', 'start_s': 420, 'end_s': 600}]})
+
+
 def _feed_demo_inputs(sid):
     """把规范算例当成「用户录入」走公开接口写进去，再让引擎算。
 
     演示库本身不预置任何观测值（否则界面会显示用户没算过的分数）；
     冒烟要验的是引擎，所以这里按真实录入路径把输入补齐。
+
+    B2–B5 的 x 已改为系统量（由 GradeUnit 明细汇总），直接写 x 不再生效，
+    所以这里改成写明细；A 同样走证据 + 聚焦时段。
     """
     spec = {
         ('video', 'A2'): {'V': 0.52, 'qneg': 0.18},
         ('video', 'A5'): {'D': 0.52, 'B': 0.06},
         ('video', 'B3'): {'r': 0.26, 'nresp': 11, 'rd': 0.75, 'nboard': 0},
-        ('audio', 'A'): {'U': 2.5 / 3, 'V': 2.5 / 3, 'F': 420 / 600},
         ('audio', 'B1'): {'x': 200.0},
-        ('audio', 'B2'): {'x': 0.625},
-        ('audio', 'B3'): {'x': 0.90},
-        ('audio', 'B4'): {'x': 0.90},
-        ('audio', 'B5'): {'x': 0.75},
         ('audio', 'B6'): {'x': 5 / 11},
     }
     for (domain, code), vals in spec.items():
         http('POST', '/api/sessions/%s/inputs/bulk' % sid,
              {'indicator_code': code, 'values': vals, 'domain': domain, 'note': '冒烟：规范算例录入'})
+    # B2 5/8=0.625、B3 18/20=0.90、B4 9/10=0.90、B5 (1+0.5)/2=0.75
+    _units(sid, 'B2', [{'unit_code': 'F-%02d' % i, 'grade': g}
+                       for i, g in enumerate([1, 1, 1, 1, 1, 0, 0, 0], 1)])
+    _units(sid, 'B3', [{'unit_code': 'T-01', 'n_ref': 20, 'n_sub': 1, 'n_del': 1}])
+    _units(sid, 'B4', [{'unit_code': 'U-%02d' % i, 'grade': g}
+                       for i, g in enumerate([1] * 9 + [0], 1)])
+    _units(sid, 'B5', [{'unit_code': 'K-01', 'm_i': 2, 'e_json': '1,1'},
+                       {'unit_code': 'K-02', 'm_i': 2, 'e_json': '0.5,0.5'}])
+    _feed_audio_a(sid)
     for domain in ('video', 'audio'):
         js = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': domain})[1], 'composite')
         if js['composite'].get('total_w') is None:
@@ -791,6 +816,7 @@ case('course_missing_rule', lambda: _course_missing_rule())
 case('course_attach_guard', lambda: _course_attach_detach())
 case('params_wired', lambda: _params_wired())
 case('audio_a_grade_rollup', lambda: _audio_a_grade_rollup())
+case('audio_units_rollup', lambda: _audio_units_rollup())
 
 
 # ---------- 参数集接线与 A 取数（2026-12-07 补） ----------
@@ -855,59 +881,230 @@ def _clear_a_inputs(sid):
 
 
 def _audio_a_grade_rollup():
-    """A 的 U、V 由逐目标 a_j、逐检查点 c_jk 汇总，而不是让人在系统外手算比值。
+    """A 的 U、V 由逐目标 a_j、逐检查点 c_jk 汇总——但等级落在**证据**上，不再是输入框。
 
-    规 1：全部判 1、a:G01 判 0 → U=5/6、V=1 → A=97.5（0.15×0.8333+0.60+0.25）。
-    规 2：抽掉一个 c_jk → 按 G-AU-A1 只出区间，不给点分。
+    规 1：全部判 1、G01 的 a_j 判 0、R 段铺满 → U=5/6、V=1、F=1 → A=97.5。
+    规 2：加一段 M（相关性待定）→ F 有界，按规范只出区间 [95.2, 97.5]。
+    规 3：抽掉一个 c_jk → 缺测（不给区间、不补零），并在 empty_reason 里说明缺什么。
     """
     sid = SID_WITH_OBJ()
     if not sid:
         raise AssertionError('没有带教学目标与音频资产的场次，无法验证 A')
-    ov = need(http('GET', '/api/sessions/%s/overview' % sid)[1])
-    objs = ov.get('objectives') or []
+    v = need(http('GET', '/api/sessions/%s/audio/a' % sid)[1])
+    objs = v.get('objectives') or []
     if not objs:
         raise AssertionError('演示场次缺教学目标（A 的分母）')
+    # 就绪度里不该再出现 a:/c: 的假输入框：等级走证据，不走进 InputValue
     ready = need(http('GET', '/api/sessions/%s/readiness?domain=audio' % sid)[1])
-    ind = next((i for i in (ready.get('indicators') or []) if i['code'] == 'A'), None)
-    if not ind or not any(str(p['var']).startswith('a:') for p in ind.get('parts') or []):
-        raise AssertionError('A 的就绪度应给出逐目标 a_j / 逐检查点 c_jk 的输入框')
+    ind = next((i for i in (ready.get('indicators') or []) if i['code'] == 'A'), {})
+    if any(str(p['var']).startswith(('a:', 'c:')) for p in ind.get('parts') or []):
+        raise AssertionError('A 的就绪度不该再列 a:/c: 输入框（等级已改为证据驱动）')
 
+    def grades(items):
+        return need(http('POST', '/api/sessions/%s/audio/a/grades' % sid, {'items': items})[1])
+
+    def segs(rows):
+        return need(http('POST', '/api/sessions/%s/audio/a/segments' % sid,
+                         {'segments': rows})[1])
+
+    def evaluate_a():
+        d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
+        return next(r for r in d['results'] if r['indicator_code'] == 'A')
+
+    # 演示库里可能残留旧版本手填的 U/V/F（那时 A 允许直接填比值）：先清掉，
+    # 否则 U/V 会盖过证据链，本用例验的东西就不成立了。收尾时按原样写回。
+    keep_inputs = [{'var': r['var'], 'value': r['value']} for r in _a_inputs(sid)]
     _clear_a_inputs(sid)
-    vals = {'F': 1.0}
-    for o in objs:
-        vals['a:' + o['code']] = 0.0 if o['code'] == 'G01' else 1.0
-        for k in (o.get('checkpoints') or []):
-            vals['c:%s.%s' % (o['code'], k['code'])] = 1.0
-    need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
-              {'domain': 'audio', 'indicator_code': 'A', 'values': vals})[1])
-    d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
-    a = next(r for r in d['results'] if r['indicator_code'] == 'A')
-    if a['availability'] != 'scored' or a['score'] is None:
-        raise AssertionError('A 应出点分，实际 %s / %s' % (a['availability'], a['empty_reason']))
-    if abs(float(a['score']) - 97.5) > 0.15:
-        raise AssertionError('A 应为 97.5，实际 %s（U=%s V=%s）'
-                             % (a['score'], (a.get('detail') or {}).get('x'), vals))
-    parts = {p['var']: p['value'] for p in (a['detail'] or {}).get('parts') or []}
-    if abs(float(parts['U']) - 5 / 6) > 1e-3:
-        raise AssertionError('U 应为 5/6（6 项目标、1 项判 0），实际 %s' % parts.get('U'))
+    try:
+        grades([{'target_kind': 'objective', 'target_id': o['id'], 'grade': None} for o in objs] +
+               [{'target_kind': 'checkpoint', 'target_id': k['id'], 'grade': None}
+                for o in objs for k in (o.get('checkpoints') or [])])
+        segs([])
 
-    # 抽掉一个检查点等级 → 只出区间
-    last = 'c:%s.%s' % (objs[-1]['code'], objs[-1]['checkpoints'][-1]['code'])
-    http('DELETE', '/api/entities/InputValue/%s' % next(
-        r['id'] for r in _a_inputs(sid) if r['var'] == last))
-    d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
-    a = next(r for r in d['results'] if r['indicator_code'] == 'A')
-    if a['availability'] != 'interval' or a['score'] is not None:
-        raise AssertionError('未判项存在时应只出区间，实际 %s / %s'
-                             % (a['availability'], a['score']))
-    if not (a['interval_u'] > a['interval_l']):
-        raise AssertionError('区间上界应大于下界：%s–%s' % (a['interval_l'], a['interval_u']))
+        # 自动切段是**只读**的：系统只切「哪几段在讲」，标签由人确认。
+        # 它必须按时间递增、互不重叠，且不能顺手把段写进库。
+        sug = need(http('GET', '/api/sessions/%s/audio/a/segments/suggest' % sid)[1])
+        srows = sug.get('rows') or []
+        for i, r in enumerate(srows):
+            if r.get('label') not in ('R', 'O', 'M'):
+                raise AssertionError('候选段的标签只能是 R/O/M，实际 %r' % (r.get('label'),))
+            if float(r['end_s']) <= float(r['start_s']):
+                raise AssertionError('候选段起止不合法：%s' % r)
+            if i and float(r['start_s']) < float(srows[i - 1]['end_s']) - 1e-6:
+                raise AssertionError('候选段应互不重叠且按时间递增：%s' % srows[i - 1:i + 1])
+        if (need(http('GET', '/api/sessions/%s/audio/a' % sid)[1]).get('segments') or {}).get('rows'):
+            raise AssertionError('自动切段不该写库（此刻库里的聚焦时段已清空）')
 
-    # 复原成演示算例的 A 值，别把库留在测试态
-    _clear_a_inputs(sid)
-    need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
-              {'domain': 'audio', 'indicator_code': 'A',
-               'values': {'U': 2.5 / 3, 'V': 2.5 / 3, 'F': 420 / 600}})[1])
+        items = []
+        for o in objs:
+            items.append({'target_kind': 'objective', 'target_id': o['id'],
+                          'grade': 0.0 if o['code'] == 'G01' else 1.0,
+                          'start_s': 0, 'end_s': 60})
+            for k in (o.get('checkpoints') or []):
+                items.append({'target_kind': 'checkpoint', 'target_id': k['id'],
+                              'grade': 1.0, 'start_s': 0, 'end_s': 60})
+        g = grades(items)
+        if not g.get('saved'):
+            raise AssertionError('等级证据没有落库：%s' % g)
+        segs([{'label': 'R', 'start_s': 0, 'end_s': 600}])
+
+        # 段表必须按起时递增返回：repo.list_ 没有 ORDER BY，
+        # 不显式排序的话界面上「起」列会乱跳，看起来像数据坏了。
+        sv = need(http('GET', '/api/sessions/%s/audio/a' % sid)[1])
+        starts = [r['start_s'] for r in ((sv.get('segments') or {}).get('rows') or [])]
+        if starts != sorted(starts):
+            raise AssertionError('段表应按起时递增返回，实际 %s' % starts)
+
+        a = evaluate_a()
+        if a['availability'] != 'scored' or a['score'] is None:
+            raise AssertionError('A 应出点分，实际 %s / %s' % (a['availability'], a['empty_reason']))
+        if abs(float(a['score']) - 97.5) > 0.15:
+            raise AssertionError('A 应为 97.5，实际 %s' % a['score'])
+
+        # 登记了 R/O/M 时段之后，F 就由时段决定：手填一个比值不能把它盖掉。
+        # （旧行为是"人工优先"，于是界面上写着「系统计算」却跑的是纸面数字。）
+        need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
+                  {'domain': 'audio', 'indicator_code': 'A', 'values': {'F': 0.2}})[1])
+        a = evaluate_a()
+        if a['availability'] != 'scored' or abs(float(a['score']) - 97.5) > 0.15:
+            raise AssertionError('登记时段后手填 F 不该生效（A 仍应为 97.5），实际 %s / %s'
+                                 % (a['availability'], a['score']))
+        parts = {p['var']: p['value'] for p in (a['detail'] or {}).get('parts') or []}
+        if abs(float(parts['U']) - 5 / 6) > 1e-3:
+            raise AssertionError('U 应为 5/6（6 项目标、G01 判 0），实际 %s' % parts.get('U'))
+
+        # 加一段 M：F 变成有界 → 只出区间
+        segs([{'label': 'R', 'start_s': 0, 'end_s': 600},
+              {'label': 'M', 'start_s': 600, 'end_s': 660}])
+        a = evaluate_a()
+        if a['availability'] != 'interval' or a['score'] is not None:
+            raise AssertionError('F 有界时应只出区间，实际 %s / %s'
+                                 % (a['availability'], a['score']))
+        if not (a['interval_l'] and a['interval_u']
+                and abs(a['interval_l'] - 95.2) < 0.3 and abs(a['interval_u'] - 97.5) < 0.3):
+            raise AssertionError('区间应约 [95.2, 97.5]，实际 [%s, %s]'
+                                 % (a['interval_l'], a['interval_u']))
+
+        # 抽掉一个 c_jk → 缺测（U/V 缺值不给区间，也不补零）
+        last = (objs[-1].get('checkpoints') or [])[-1]
+        grades([{'target_kind': 'checkpoint', 'target_id': last['id'], 'grade': None}])
+        a = evaluate_a()
+        if a['availability'] != 'not_observed' or a['score'] is not None:
+            raise AssertionError('缺一个 c_jk 时应缺测，实际 %s / %s'
+                                 % (a['availability'], a['score']))
+        if 'c_jk' not in (a.get('empty_reason') or ''):
+            raise AssertionError('缺测原因应指出 c_jk，实际 %s' % a.get('empty_reason'))
+    finally:
+        grades([{'target_kind': 'objective', 'target_id': o['id'], 'grade': None} for o in objs] +
+               [{'target_kind': 'checkpoint', 'target_id': k['id'], 'grade': None}
+                for o in objs for k in (o.get('checkpoints') or [])])
+        segs([])
+        _clear_a_inputs(sid)   # 用例中途写进去的手填 F 一并清掉
+        if keep_inputs:
+            need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
+                      {'domain': 'audio', 'indicator_code': 'A',
+                       'values': {r['var']: r['value'] for r in keep_inputs}})[1])
+    return True
+
+
+def _units(sid, code, rows):
+    return http('POST', '/api/sessions/%s/audio/units' % sid,
+                {'indicator_code': code, 'units': rows})
+
+
+def _clear_units(sid, codes=('B2', 'B3', 'B4', 'B5', 'C1')):
+    for code in codes:
+        _units(sid, code, [])
+
+
+def _b_inputs(sid, code):
+    return (http('GET', '/api/sessions/%s/inputs?domain=audio&indicator=%s'
+                 % (sid, code))[1].get('data') or {}).get('rows') or []
+
+
+def _audio_units_rollup():
+    """B2–B5 的 x 由评分单元明细汇总，C1 的候选/确认录得进去。
+
+    规 1：B3 两批 N=20/20、S=1/2、D=1/2 → ΣN=40、ΣC=34 → x=0.85（85 分）。
+    规 2：B4 三单元 1/0.5/1 → 5/6=0.8333；B5 两单元 z=5/6、3/4 → x=0.7917。
+    规 3：B5 明细清空 → 门禁 G-AU-B5-1 拦截（not_applicable），不是静默 0 分。
+    规 4：不一致的明细直接 400（S+D>N、m_i 与行为等级数不符），不产出"看起来像结论"的错分。
+    规 5：C1 有候选就转 pending_review，权重 0、不参与合成。
+    """
+    sid = SID_WITH_OBJ()
+    if not sid:
+        raise AssertionError('没有带目标与音频资产的场次，无法验证评分单元')
+    _clear_units(sid)
+    keep_inputs = [(c, [{'var': r['var'], 'value': r['value']} for r in _b_inputs(sid, c)
+                        if r.get('source') != 'system'])
+                   for c in ('B3', 'B4', 'B5')]
+    try:
+        _units(sid, 'B3', [
+            {'unit_code': 'T-01', 'n_ref': 20, 'n_sub': 1, 'n_del': 1, 'n_ins': 0},
+            {'unit_code': 'T-02', 'n_ref': 20, 'n_sub': 2, 'n_del': 2, 'n_ins': 1}])
+        f = need(http('GET', '/api/sessions/%s/audio/units?indicator=B3' % sid)[1])['units']['B3']['facts']
+        if f['N'] != 40 or f['C'] != 34 or abs(f['x'] - 0.85) > 1e-6:
+            raise AssertionError('B3 汇总应为 ΣN=40、ΣC=34、x=0.85，实际 %s' % f)
+        if f['S'] != 3 or f['D'] != 3 or f['I'] != 1:
+            raise AssertionError('B3 的 S/D/I 合计应为 3/3/1，实际 %s' % f)
+
+        _units(sid, 'B4', [{'unit_code': 'U-01', 'grade': 1},
+                           {'unit_code': 'U-02', 'grade': 0.5},
+                           {'unit_code': 'U-03', 'grade': 1}])
+        _units(sid, 'B5', [{'unit_code': 'K-01', 'm_i': 3, 'e_json': '1,1,0.5'},
+                           {'unit_code': 'K-02', 'm_i': 2, 'e_json': '1,0.5'}])
+        _units(sid, 'C1', [{'unit_code': 'C-01', 'n_ref': 2, 'n_correct': 1}])
+
+        d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
+        rows = {r['indicator_code']: r for r in d['results']}
+        for code, want in (('B3', 85.0), ('B4', 83.3), ('B5', 79.2)):
+            r = rows[code]
+            if r['availability'] != 'scored' or r['score'] is None:
+                raise AssertionError('%s 应由明细汇总出点分，实际 %s / %s'
+                                     % (code, r['availability'], r['empty_reason']))
+            if abs(float(r['score']) - want) > 0.15:
+                raise AssertionError('%s 应为 %s，实际 %s' % (code, want, r['score']))
+        # x 是系统量：库里写出来的是 system，不是 manual
+        for code in ('B3', 'B4', 'B5'):
+            srcs = {r['var']: r.get('source') for r in _b_inputs(sid, code)}
+            if srcs.get('x') != 'system':
+                raise AssertionError('%s 的 x 应以 system 写入，实际 %s' % (code, srcs))
+
+        c1 = rows['C1']
+        if c1['availability'] != 'pending_review':
+            raise AssertionError('C1 有候选时应转待复核，实际 %s' % c1['availability'])
+        if (c1.get('detail') or {}).get('check', {}).get('N_cand') != 2:
+            raise AssertionError('C1 的候选数应读 GradeUnit，实际 %s' % c1.get('detail'))
+
+        # 规 3：B5 没登记 → 门禁拦截，不退化成"缺值但看起来可以补"
+        _units(sid, 'B5', [])
+        d = need(http('POST', '/api/sessions/%s/evaluate' % sid, {'domain': 'audio'})[1])
+        b5 = next(r for r in d['results'] if r['indicator_code'] == 'B5')
+        if b5['availability'] != 'not_applicable':
+            raise AssertionError('B5 无明细应被 G-AU-B5-1 拦截，实际 %s' % b5['availability'])
+        if 'G-AU-B5-1' not in (b5.get('empty_reason') or ''):
+            raise AssertionError('B5 的拦截原因应指 G-AU-B5-1，实际 %s' % b5.get('empty_reason'))
+
+        # 规 4：不一致的明细必须 400，不能"算一个看起来像结论的数"
+        bad1 = _units(sid, 'B3', [{'unit_code': 'X', 'n_ref': 10, 'n_sub': 6, 'n_del': 6}])
+        if bad1[0] or '超过参考词次' not in json.dumps(bad1[1], ensure_ascii=False):
+            raise AssertionError('S+D>N 应 400，实际 %s' % (bad1,))
+        bad2 = _units(sid, 'B5', [{'unit_code': 'Y', 'm_i': 3, 'e_json': '1,1'}])
+        if bad2[0] or '适用行为数' not in json.dumps(bad2[1], ensure_ascii=False):
+            raise AssertionError('m_i 与行为等级数量不符应 400，实际 %s' % (bad2,))
+        bad3 = _units(sid, 'B2', [{'unit_code': 'F', 'grade': 0.7}])
+        if bad3[0] or '0 / 0.5 / 1' not in json.dumps(bad3[1], ensure_ascii=False):
+            raise AssertionError('等级只能是 0/0.5/1，实际 %s' % (bad3,))
+    finally:
+        _clear_units(sid)
+        for code in ('B3', 'B4', 'B5'):
+            for r in _b_inputs(sid, code):
+                http('DELETE', '/api/entities/InputValue/%s' % r['id'])
+        for code, rows in keep_inputs:
+            if rows:
+                need(http('POST', '/api/sessions/%s/inputs/bulk' % sid,
+                          {'domain': 'audio', 'indicator_code': code,
+                           'values': {r['var']: r['value'] for r in rows}})[1])
     return True
 
 

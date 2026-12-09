@@ -25,7 +25,16 @@
     "audio.vad_db_over_floor": "工程初值（高出噪声底 6 dB 判语音）",
     "audio.vad_min_speech_s": "工程初值",
     "audio.vad_min_gap_s": "工程初值",
-    "audio.coverage_min_ratio": "项目口径（转写时码跨度不足媒资时长 50% 时语速类指标留空）"
+    "audio.coverage_min_ratio": "项目口径（转写时码跨度不足媒资时长 50% 时语速类指标留空）",
+    "audio.auto_grade.a_full": "工程初值：开场窗内整条覆盖≥0.45 且含任务/标准词，待真实课堂校准",
+    "audio.auto_grade.a_partial": "工程初值：整条或子句覆盖≥0.25",
+    "audio.auto_grade.c_full": "工程初值：整条覆盖≥0.5 且含解释词",
+    "audio.auto_grade.c_partial": "工程初值：整条或子句覆盖≥0.25",
+    "audio.auto_grade.window_scanned": "工程初值：窗内可判语音≥80% 才允许判 0（否则留待人工）",
+    "audio.auto_grade.c_zero_min_coverage": "工程初值：全段覆盖≥80% 才允许判 c=0",
+    "audio.auto_grade.min_transcript_coverage": "工程初值：转写覆盖<50% 不判级（与 B1/B6 的空值门槛一致）",
+    "audio.focus_window_s": "工程初值：自动切段的窗长（2 h 以上的课按 10 min 切，几十段的量人还看得过来）",
+    "audio.focus_min_speech_s": "工程初值：窗内教师语音≥60 s 才算「在讲」，否则不生成候选段（不进 R+O+M 分母）"
   },
   "video": {
     "detect_fps": 5,
@@ -33,7 +42,12 @@
     "hmin_window_s": 300,
     "interval_band": 0.05,
     "nominal_total": 100,
-    "structure_thresholds_min": { "导入": 2, "展开": 10, "小结": 2, "检测": 5 },
+    "structure_thresholds_min": {
+      "导入": 2,
+      "展开": 10,
+      "小结": 2,
+      "检测": 5
+    },
     "min_coverage_for_grade": 0.85,
     "normalize_when_all_not_applicable": true
   },
@@ -41,7 +55,7 @@
     "window_s": 30,
     "min_speech_s_in_window": 5,
     "long_pause_tau_s": 1.5,
-    "opening_window_ratio": 0.10,
+    "opening_window_ratio": 0.1,
     "opening_window_cap_s": 300,
     "coverage_min_ratio": 0.5,
     "round_decimals": 1,
@@ -56,7 +70,73 @@
     "f0_hop_ms": 10,
     "f0_min_hz": 70,
     "f0_max_hz": 400,
-    "voiced_periodicity_min": 0.35
+    "voiced_periodicity_min": 0.35,
+    "focus_window_s": 600,
+    "focus_min_speech_s": 60,
+    "auto_grade": {
+      "enabled": true,
+      "min_transcript_coverage": 0.5,
+      "window_scanned": 0.8,
+      "a_full": 0.45,
+      "a_partial": 0.25,
+      "c_full": 0.5,
+      "c_partial": 0.25,
+      "c_zero_min_coverage": 0.8,
+      "calibrated": false,
+      "note": "A 的自动判级阈值：工程初值，须用同语言同课型样本校准后冻结（AX13）"
+    },
+    "auto_b": {
+      "enabled": true,
+      "calibrated": false,
+      "short_span_s": 1800,
+      "layers": 3,
+      "b2": {
+        "samples_normal": 18,
+        "samples_short": 9,
+        "frame_ms": 40,
+        "hop_ms": 10,
+        "f0_min_hz": 75,
+        "f0_max_hz": 500,
+        "auto_min_strength": 0.2,
+        "auto_full_strength": 0.55,
+        "min_voiced_ratio": 0.25,
+        "peak_scale": 2.5,
+        "overlap_min_s": 2.0,
+        "overlap_ratio": 0.25
+      },
+      "b4": {
+        "unit_min_s": 5,
+        "unit_max_s": 45,
+        "unit_gap_s": 2.5,
+        "pause_s": 1.2,
+        "event_light": 2,
+        "event_heavy": 3,
+        "samples_normal": 18,
+        "samples_short": 9,
+        "min_units_normal": 12,
+        "min_units_short": 6,
+        "min_speech_normal_s": 120,
+        "min_speech_short_s": 45
+      },
+      "b5": {
+        "unit_min_s": 5,
+        "unit_max_s": 45,
+        "unit_gap_s": 2.5,
+        "samples_normal": 9,
+        "samples_short": 6,
+        "min_units_normal": 6,
+        "min_units_short": 3
+      },
+      "b3": {
+        "proxy": true,
+        "proxy_approved": false,
+        "segments_normal": 9,
+        "segments_short": 6,
+        "seg_min_s": 10,
+        "seg_max_s": 20
+      },
+      "note": "B2/B4/B5 规则基线阈值（修订版规范 §五/§七/§八）与 B3 代理参数；全部为工程初值，须用真实课堂样本校准（AX13）。B3 正式分仍须目标听者，代理分带 proxy=true"
+    }
   },
   "evidence": {
     "min_clip_s": 0.5,

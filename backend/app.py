@@ -30,6 +30,9 @@ from errors import AppError, bad_request, not_found  # noqa: E402
 from http_kit import Request, Response, Router, fail, file_response, ok  # noqa: E402
 from ontology import catalog, ddl, loader, validator  # noqa: E402
 from services import evaluate, ingest, seed  # noqa: E402
+from services import audio_a as audio_a_svc  # noqa: E402
+from services import audio_units as audio_units_svc  # noqa: E402
+from services import auto_flow as auto_flow_svc  # noqa: E402
 from services import cloud as cloud_svc  # noqa: E402
 from services import media as media_svc  # noqa: E402
 from services import state as state_svc  # noqa: E402
@@ -270,6 +273,35 @@ def sess_eval(req, p):
     return ok(evaluate.evaluate_session(p['sid'], domain, config.AUDIT_ACTOR, persist=True))
 
 
+@route('POST', '/api/sessions/{sid}/auto-evaluate')
+def sess_auto_eval(req, p):
+    """一键跑完一个域的全流程：预处理 → 转写（缺则自动上云）→ 自动判级 → 聚焦时段
+    → 逐项判定 → 评价 → 指标覆盖清单。
+
+    默认异步：立刻返回 job 快照，前端轮询 `GET .../auto-evaluate/{jid}`。原因是缺转写时
+    这一步会真的去跑云端 ASR（89 分钟的课切片要 5–8 分钟），同步 HTTP 只会让浏览器
+    干等且看不到进度。`{sync: true}` 保留同步返回，给脚本与自检用。
+    """
+    _session_or_404(p['sid'])
+    body = req.json or {}
+    domain = body.get('domain') or 'audio'
+    if domain not in ('video', 'audio'):
+        raise bad_request('domain 只能是 video 或 audio')
+    if body.get('sync'):
+        return ok(auto_flow_svc.run(p['sid'], domain, config.AUDIT_ACTOR,
+                                    force_preprocess=bool(body.get('force')),
+                                    allow_asr=body.get('asr') is not False))
+    return ok({'job': auto_flow_svc.start(p['sid'], domain, config.AUDIT_ACTOR,
+                                          force_preprocess=bool(body.get('force')),
+                                          allow_asr=body.get('asr') is not False)})
+
+
+@route('GET', '/api/sessions/{sid}/auto-evaluate/{jid}')
+def sess_auto_job(req, p):
+    """一键流程的进度：steps 逐步追加，note 是当前正在做的那一步。"""
+    return ok({'job': auto_flow_svc.status(p['jid'])})
+
+
 @route('GET', '/api/sessions/{sid}/results')
 def sess_results(req, p):
     sid = p['sid']
@@ -440,6 +472,65 @@ def sess_slides(req, p):
                 'chars': body.get('chars'), 'elapsed_s': body.get('elapsed_s'),
                 'usage': body.get('usage'), 'read_ref': body.get('read_ref')}
     return ok({'plan': pl, 'assets': assets, 'task': task})
+
+
+# ---- 音频 A：目标/检查点等级证据 + 聚焦时段（A 的取数入口）----
+# a_j/c_jk 不再走 InputValue 输入框：等级落在带时码的 Evidence 上，F 落在 Segment(focus)。
+# 这四个接口就是 A 面板的全部入口，折算仍由 indicators.calculators.audio_a_facts 做。
+@route('GET', '/api/sessions/{sid}/audio/a')
+def sess_audio_a(req, p):
+    _session_or_404(p['sid'])
+    return ok(audio_a_svc.view(p['sid']))
+
+
+@route('POST', '/api/sessions/{sid}/audio/a/grades')
+def sess_audio_a_grades(req, p):
+    _session_or_404(p['sid'])
+    body = req.json or {}
+    return ok(audio_a_svc.save_grades(p['sid'], body.get('items'), config.AUDIT_ACTOR))
+
+
+@route('POST', '/api/sessions/{sid}/audio/a/segments')
+def sess_audio_a_segments(req, p):
+    _session_or_404(p['sid'])
+    body = req.json or {}
+    return ok(audio_a_svc.save_segments(p['sid'], body.get('segments'), config.AUDIT_ACTOR))
+
+
+@route('GET', '/api/sessions/{sid}/audio/a/segments/suggest')
+def sess_audio_a_seg_suggest(req, p):
+    """自动切候选聚焦时段（只读、不写库）：按「有教师讲授」的窗切，默认标 R。"""
+    _session_or_404(p['sid'])
+    return ok(audio_a_svc.suggest_segments(p['sid'], req.query.get('window_s')))
+
+
+# ---- 音频 B2/B3/B4/B5/C1：评分单元明细（x 由明细汇总，不给人拍总数）----
+@route('GET', '/api/sessions/{sid}/audio/units')
+def sess_audio_units(req, p):
+    _session_or_404(p['sid'])
+    return ok(audio_units_svc.view(p['sid'], req.query.get('indicator')))
+
+
+@route('GET', '/api/sessions/{sid}/audio/units/suggest')
+def sess_audio_units_suggest(req, p):
+    """候选明细骨架（只读不写库）：只铺时码/参考词次/线索，等级留空由人判。"""
+    _session_or_404(p['sid'])
+    return ok(audio_units_svc.suggest(p['sid'], req.query.get('indicator_code')))
+
+
+@route('POST', '/api/sessions/{sid}/audio/units')
+def sess_audio_units_save(req, p):
+    _session_or_404(p['sid'])
+    body = req.json or {}
+    return ok(audio_units_svc.save(p['sid'], body.get('indicator_code'),
+                                   body.get('units'), config.AUDIT_ACTOR))
+
+
+@route('POST', '/api/sessions/{sid}/audio/a/auto')
+def sess_audio_a_auto(req, p):
+    """跑一次自动判级（转写 + 课件）。结果写成 reviewer=auto 的证据，人工证据优先。"""
+    _session_or_404(p['sid'])
+    return ok(audio_a_svc.run_auto(p['sid'], config.AUDIT_ACTOR))
 
 
 @route('GET', '/api/sessions/{sid}/retrieval')

@@ -527,6 +527,110 @@
       ]
     },
     {
+      "id": "GradeUnit",
+      "label": "评分单元",
+      "comment": "B2 的语义焦点、B3 的听写批次、B4/B5 的讲解单元、C1 的核查批次都落在这里。指标的 x 由这些明细汇总（source=system），人不再直接拍一个均值：没有明细就没有 x，也就没有分。",
+      "fields": [
+        {
+          "id": "indicator_code",
+          "label": "指标编号",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "B2",
+            "B3",
+            "B4",
+            "B5",
+            "C1"
+          ]
+        },
+        {
+          "id": "kind",
+          "label": "单元类型",
+          "type": "enum",
+          "required": true,
+          "options": [
+            "focus",
+            "listening",
+            "unit",
+            "check"
+          ],
+          "comment": "focus=B2 焦点；listening=B3 听写批次；unit=B4/B5 讲解单元；check=C1 核查批次"
+        },
+        {
+          "id": "unit_code",
+          "label": "单元编号",
+          "type": "string",
+          "max": 32
+        },
+        {
+          "id": "grade",
+          "label": "等级（0/0.5/1）",
+          "type": "float"
+        },
+        {
+          "id": "n_ref",
+          "label": "参考词次 N（C1 为候选数）",
+          "type": "int"
+        },
+        {
+          "id": "n_correct",
+          "label": "正确词次 C（C1 为确认数）",
+          "type": "int"
+        },
+        {
+          "id": "n_sub",
+          "label": "替代 S",
+          "type": "int"
+        },
+        {
+          "id": "n_del",
+          "label": "遗漏 D",
+          "type": "int"
+        },
+        {
+          "id": "n_ins",
+          "label": "插入 I",
+          "type": "int"
+        },
+        {
+          "id": "m_i",
+          "label": "适用行为数 m_i",
+          "type": "int"
+        },
+        {
+          "id": "e_json",
+          "label": "逐行为等级（逗号分隔的 0/0.5/1）",
+          "type": "text"
+        },
+        {
+          "id": "start_s",
+          "label": "起始秒",
+          "type": "float"
+        },
+        {
+          "id": "end_s",
+          "label": "结束秒",
+          "type": "float"
+        },
+        {
+          "id": "note",
+          "label": "说明",
+          "type": "text"
+        },
+        {
+          "id": "source",
+          "label": "来源",
+          "type": "enum",
+          "options": [
+            "auto",
+            "manual"
+          ],
+          "comment": "auto=系统按规则基线判定（B2/B4/B5 自动，B3 代理），manual=人工录入或改过；人工行存在时自动步骤不再覆盖"
+        }
+      ]
+    },
+    {
       "id": "Evidence",
       "label": "证据片段",
       "comment": "一切等级判定都必须落到带时码的证据上，否则只能记 pending。",
@@ -1222,6 +1326,14 @@
       "domain": "Session",
       "range": "Segment",
       "cardinality": "0..n"
+    },
+    {
+      "id": "hasGradeUnit",
+      "label": "登记评分单元",
+      "domain": "Session",
+      "range": "GradeUnit",
+      "cardinality": "0..n",
+      "comment": "B2 焦点 / B3 听写批次 / B4-B5 讲解单元 / C1 核查批次的明细，指标 x 由此汇总"
     },
     {
       "id": "aboutIndicator",

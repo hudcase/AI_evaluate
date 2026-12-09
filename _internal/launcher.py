@@ -67,11 +67,16 @@ def http_json(url, timeout=2.0):
         return json.loads(r.read().decode('utf-8', 'replace'))
 
 
-def health_data(port=None):
-    """返回 /api/health 的 data；服务没起或不是本项目则返回 None。"""
+def health_data(port=None, timeout=6.0):
+    """返回 /api/health 的 data；服务没起或不是本项目则返回 None。
+
+    timeout 默认 6 s 而不是 2 s：/api/health 会探一次数据库，MySQL 正忙
+    （大查询、崩溃恢复）时 2 s 内答不上来，就会被误判成"端口被别的程序占了"，
+    于是启动器换到 8771，用户却还在看 8770 的旧页面——这种"越修越乱"的根因就是它。
+    """
     url = health_url() if port is None else 'http://%s:%d/api/health' % (config.HOST, port)
     try:
-        res = http_json(url)
+        res = http_json(url, timeout=timeout)
     except Exception:
         return None
     if not res or not res.get('ok'):
@@ -172,14 +177,25 @@ def ensure_mysql():
         pass
     _say('MySQL 未就绪，尝试自动启动（mysql_ctl start）...')
     ctl = os.path.join(BACKEND, 'tools', 'mysql_ctl.py')
+    # 这里必须**边跑边打印**：以前用 subprocess.run(capture_output=True) 把子进程输出
+    # 整段吞掉，mysqld 初始化最长要 45 s，屏幕上 45 s 一个字都不出，看起来就是卡死。
     try:
-        r = subprocess.run([sys.executable, ctl, 'start'], cwd=ROOT,
-                           capture_output=True, encoding='utf-8', errors='replace', timeout=180)
-        for line in (r.stdout or '').strip().splitlines()[-8:]:
-            _say('  ' + line)
-        if r.returncode not in (0,):
-            for line in (r.stderr or '').strip().splitlines()[-4:]:
-                _say('  ! ' + line)
+        proc = subprocess.Popen([sys.executable, ctl, 'start'], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding='utf-8', errors='replace')
+        deadline = time.time() + 150
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                _say('  ' + line)
+            if time.time() > deadline:
+                proc.kill()
+                _say('  ! mysql_ctl 超过 150 s 未结束，已终止')
+                break
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
     except Exception as exc:
         _say('  ! 调用 mysql_ctl 失败：%s' % exc)
     try:
@@ -275,7 +291,16 @@ def start_server(wait_s=90):
 
     claim_port()
 
-    ensure_mysql()
+    # 数据库不通就不要"照常起来"：服务是能起，但场次列表、评价、就绪度全是空的，
+    # 用户只会看到一片空白却以为启动成功了。宁可当场停下并说清修法。
+    if not ensure_mysql() and os.environ.get('ONTO_DB_FALLBACK', '').lower() not in ('1', 'true', 'yes'):
+        raise RuntimeError(
+            'MySQL 仍未就绪，服务即使起来也读不到数据。\n'
+            '请先启动数据库（任一即可）：\n'
+            '  1) %s backend\\tools\\mysql_ctl.py start\n'
+            '  2) 双击「启动网页版.bat」重试（会自动拉起）\n'
+            '  3) 想用 SQLite 回退：设置环境变量 ONTO_DB_FALLBACK=1'
+            % sys.executable)
 
     os.makedirs(config.LOG_DIR, exist_ok=True)
     logf = open(SERVE_LOG, 'a', encoding='utf-8')
@@ -401,7 +426,11 @@ def open_app_window(url=None, width=1440, height=940):
         import webbrowser
         webbrowser.open(url)
         return None
-    profile = os.path.join(os.environ.get('LOCALAPPDATA', config.DATA_DIR), 'OntoEval', 'ui-profile')
+    # profile 必须按端口分开：同一个 ui-profile 被两个实例（网页版+桌面版，
+    # 或本项目的另一份副本）同时占用时，后起的 Edge 会秒退——表现就是
+    # "双击桌面版没反应，但服务其实起来了"。
+    profile = os.path.join(os.environ.get('LOCALAPPDATA') or config.DATA_DIR,
+                           'OntoEval', 'ui-profile-%d' % config.PORT)
     os.makedirs(profile, exist_ok=True)
     cmd = [exe, '--app=' + url, '--window-size=%d,%d' % (width, height),
            '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
@@ -527,8 +556,12 @@ def run_desktop():
     alive = time.time() - t0
     _say('应用窗口已关闭（存活 %.1f 秒，退出码 %s）。' % (alive, code))
     if alive < 5:
-        # Edge 把请求转交给了已有实例，本进程秒退；此时不要停服务，否则窗口立刻 502
-        _say('窗口由已有浏览器实例接管，服务继续运行；需要结束请双击 停止服务.bat。')
+        # 两种情况：① Edge 把请求转交给了已有实例（窗口其实已经出现）；② profile 被占或被策略
+        # 拒绝导致秒退（窗口根本没出现）。区分不了就补一次系统浏览器——宁可多开一个标签，
+        # 也不要让用户面对"双击了但什么都没发生"。
+        _say('应用窗口秒退（可能该 profile 已被另一实例占用）。改用系统浏览器打开同一地址。')
+        open_browser()
+        _say('服务继续运行；需要结束请双击 停止服务.bat。')
         return
     stop_server(quiet=True)
     _say('服务已停止。')

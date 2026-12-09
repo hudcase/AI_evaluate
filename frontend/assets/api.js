@@ -77,6 +77,13 @@ export const api = {
   sessions: (q = '') => api.get('/api/sessions' + (q ? '?' + q : '')),
   overview: (sid) => api.get(`/api/sessions/${sid}/overview`),  readiness: (sid, domain) => api.get(`/api/sessions/${sid}/readiness?domain=${domain}`),
   evaluate: (sid, domain) => api.post(`/api/sessions/${sid}/evaluate`, { domain }),
+  // 一键全流程：预处理 → 转写（缺则自动上云 ASR）→ 自动判级 → 聚焦时段 → 逐项判定 → 评价
+  // 默认起后台任务并轮询进度：缺转写时要真跑云端 ASR，几分钟都可能，不能同步等。
+  autoFlowStart: (sid, domain, force, asr) =>
+    api.post(`/api/sessions/${sid}/auto-evaluate`, { domain, force: !!force, asr: asr !== false }),
+  autoFlowJob: (sid, jid) => api.get(`/api/sessions/${sid}/auto-evaluate/${jid}`),
+  autoEvaluate: (sid, domain, force) => api.post(`/api/sessions/${sid}/auto-evaluate`,
+    { domain, force: !!force, sync: true }),
   results: (sid, domain) => api.get(`/api/sessions/${sid}/results${domain ? '?domain=' + domain : ''}`),
   inputs: (sid, ind, domain) => api.get(`/api/sessions/${sid}/inputs?` +
     new URLSearchParams({ ...(domain ? { domain } : {}), ...(ind ? { indicator: ind } : {}) }).toString()),
@@ -95,6 +102,15 @@ export const api = {
   cloudCancel: (tid) => api.post(`/api/cloud/tasks/${tid}/cancel`),
   cloudSend: (tid) => api.post(`/api/cloud/tasks/${tid}/send`),
   retrieval: (sid) => api.get(`/api/sessions/${sid}/retrieval`),
+  // 音频 A：目标/检查点等级证据、聚焦时段、自动判级
+  audioA: (sid) => api.get(`/api/sessions/${sid}/audio/a`),
+  saveAGrades: (sid, items) => api.post(`/api/sessions/${sid}/audio/a/grades`, { items }),
+  saveASegments: (sid, segments) => api.post(`/api/sessions/${sid}/audio/a/segments`, { segments }),
+  suggestASegments: (sid, windowS) => api.get(`/api/sessions/${sid}/audio/a/segments/suggest${windowS ? `?window_s=${windowS}` : ''}`),
+  audioUnits: (sid, code) => api.get(`/api/sessions/${sid}/audio/units${code ? `?indicator=${code}` : ''}`),
+  suggestAudioUnits: (sid, code) => api.get(`/api/sessions/${sid}/audio/units/suggest?indicator_code=${code}`),
+  saveAudioUnits: (sid, indicatorCode, units) => api.post(`/api/sessions/${sid}/audio/units`, { indicator_code: indicatorCode, units }),
+  runAAuto: (sid) => api.post(`/api/sessions/${sid}/audio/a/auto`),
   slides: (sid) => api.get(`/api/sessions/${sid}/slides`),
   channels: () => api.get('/api/channels'),
   setChannel: (module, channel) => api.post('/api/channels', { module, channel }),

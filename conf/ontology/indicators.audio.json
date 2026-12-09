@@ -51,7 +51,7 @@
         },
         {
           "var": "F",
-          "label": "聚焦维度 F=R/E（按互斥时段汇总，手填）",
+          "label": "聚焦维度 F=R/E（由 R/O/M 互斥时段汇总，系统计算；没有时段即为空值）",
           "unit": "ratio",
           "w": 0.25,
           "scale": {
@@ -76,19 +76,22 @@
           "code": "G-AU-A1",
           "when": "三维未全部定值",
           "effect": "interval_only",
-          "reason": "只输出区间，不得给点分"
+          "reason": "只输出区间，不得给点分",
+          "auto": true
         },
         {
           "code": "G-AU-A2",
           "when": "Objective.approved = false",
           "effect": "interval_only",
-          "reason": "目标未批准，A 不得出点分（AX14）"
+          "reason": "目标未批准，A 不得出点分（AX14）",
+          "auto": true
         },
         {
           "code": "G-AU-A3",
           "when": "互斥时段存在重叠",
           "effect": "block_score",
-          "reason": "聚焦维度分母不可信（AX09）"
+          "reason": "聚焦维度分母不可信（AX09）",
+          "auto": true
         }
       ],
       "inputs": [

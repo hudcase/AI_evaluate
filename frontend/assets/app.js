@@ -9,6 +9,9 @@ const APP = {
   onto: null, health: null, caps: null,
   tab: {},           // 每个场次的当前页签
   domain: 'video',   // 当前评价域
+  lastPath: null,    // 上一次渲染的路由路径：同一路径内的切换不再清空视口（避免闪白）
+  sessList: null,    // 评价执行页用的场次列表缓存（换域时不重复拉取）
+  sessAt: 0,         // 上面这份缓存的时间戳（15 秒内复用）
 };
 
 const list = (v) => (Array.isArray(v) ? v : (typeof v === 'string' && v.trim().startsWith('[') ? (() => { try { return JSON.parse(v); } catch (e) { return []; } })() : []));
@@ -138,14 +141,22 @@ async function route() {
       a.classList.toggle('active', href === path || (href !== '/' && path.startsWith(href)));
     });
     $crumb().innerHTML = `${r.parent ? `<a class="crumb-back" href="#${r.parent}" title="返回上一级">← 返回</a>` : ''}<b>${esc(r.crumb)}</b>`;
-    $view().innerHTML = '<div class="empty">加载中…</div>';
+    // 同一个页面内的切换（如评价执行里换场次 / 换域，只改 query）不要先把整页清成
+    // 「加载中…」：那会闪一下白屏。视图已经有内容时就保留旧内容 + 变淡，数据回来再换，
+    // 视觉上是"就地更新"而不是"整页重载"。只有首次进入或换了页面才给占位。
+    const samePage = APP.lastPath === path && $view().children.length > 0;
+    if (!samePage) $view().innerHTML = '<div class="empty">加载中…</div>';
+    APP.lastPath = path;
     try {
       await r.fn(params, q);
     } catch (e) {
+      $view().classList.remove('is-loading');
       $view().innerHTML = `<div class="panel"><div class="panel-b">
         <h3>加载失败</h3><p class="muted">${esc(e.message)}</p>
         ${e.detail ? `<div class="pre"><code>${esc(JSON.stringify(e.detail, null, 1))}</code></div>` : ''}
       </div></div>`;
+    } finally {
+      $view().classList.remove('is-loading');
     }
     return;
   }
@@ -563,15 +574,32 @@ function tabOverview(ov) {
     ['参训者', (ov.participants || 0) + ' 人'], ['目标数', (ov.objectives || []).length + ' 个'],
     ['媒资', (ov.assets || []).length + ' 个'], ['证据', (ov.evidence || 0) + ' 条'],
   ])}</div></div>
-      <div class="panel"><div class="panel-h"><h2>指标结果一览</h2><span class="small muted">${(ov.results || []).length} 条</span></div>
-        <div class="panel-b tight">${table([
-    { title: '域', render: (r) => badge(r.domain === 'video' ? '视频' : '音频', 'gray') },
-    { title: '指标', key: 'indicator_code' },
-    { title: '可用性', render: (r) => avaBadge(r.availability) },
-    { title: '原始量', render: (r) => (r.raw_value === null ? '—' : num(r.raw_value, 3)) },
-    { title: '分', render: (r) => (r.score === null ? '—' : `<b>${num(r.score, 1)}</b>`) },
-  ], (ov.results || []), { empty: '尚未计算，去「录入与计算」执行一次', cls: 'compact' })}</div></div>
+      <div class="panel"><div class="panel-h"><h2>指标结果一览</h2><span class="small muted">${(ov.results || []).length} 条 · 按域分组</span></div>
+        <div class="panel-b tight">${resultGroups(s.id, ov.results || [])}</div></div>
     </div>`;
+}
+
+// 指标结果一览按域分组：音频 A 与视频 A2 编号不同、口径也完全不同，混在一张表里
+// 会看成「域串了」（2026-12-08 用户截图指出 A / A2 / B1 / A5 / B2… 交错）。
+function resultGroups(sid, results) {
+  const body = [['audio', '音频域'], ['video', '视频域']].map(([d, label]) => {
+    const rows = results.filter((r) => r.domain === d);
+    if (!rows.length) return '';
+    const scored = rows.filter((r) => r.availability === 'scored').length;
+    return `<div class="row" style="padding:8px 2px 2px;align-items:baseline">
+        <b class="small">${label}</b>
+        <span class="tiny muted">${rows.length} 项 · 已计分 ${scored}</span>
+        <span class="spacer"></span>
+        <a class="tiny" href="#/sessions/${sid}?tab=results&d=${d}">看逐项评价 →</a>
+      </div>
+      ${table([
+    { title: '指标', render: (r) => `<b>${esc(r.indicator_code)}</b><div class="tiny muted">${esc(r.name || '')}</div>` },
+    { title: '可用性', render: (r) => avaBadge(r.availability) },
+    { title: '原始量', render: (r) => (r.raw_value === null || r.raw_value === undefined ? '—' : num(r.raw_value, 3)) },
+    { title: '分', render: (r) => (r.score === null || r.score === undefined ? '—' : `<b>${num(r.score, 1)}</b>`) },
+  ], rows, { cls: 'compact' })}`;
+  }).join('');
+  return body || '<div class="empty">尚未计算，去「录入与计算」执行一次</div>';
 }
 
 async function tabAssets(body, sid, ov) {
@@ -896,6 +924,227 @@ function checkpointModal(sid, oid, ocode) {
   ]);
 }
 
+// ---------------- 音频 A：证据链面板 ----------------
+// A 不是「三个数加权」：a_j 落在目标级证据、c_jk 落在检查点级证据、F 落在 R/O/M 时段。
+// 这块面板把三条链路摊开：能自动判的先自动判（规则基线），人可逐条覆盖；
+// 没有证据的项一律显示「未判」，绝不默认成 0（0 会被读成"确认没讲"）。
+const A_GRADES = [['', '未判'], ['0', '0 未讲'], ['0.5', '0.5 部分'], ['1', '1 到位']];
+// 段表草稿：系统自动切出来的候选段还没落库，人的标签改动也存在这里，
+// 这样「自动切段 → 改标签 → 保存」中间任何一次重绘都不会把改动丢掉。
+const A_SEG_DRAFT = new Map();
+
+async function fillAudioA(sid) {
+  const el = document.getElementById('audio-a-box');
+  if (!el) return;
+  let v;
+  try {
+    v = await api.audioA(sid);
+  } catch (e) {
+    el.innerHTML = `<div class="tiny muted">A 面板读取失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const win = v.opening_window || {};
+  const c = v.computed || {};
+  const st = v.auto_grade || {};
+  const cov = st.coverage || {};
+  const cw = st.courseware || {};
+  const sums = (v.segments || {}).sums || {};
+  const objs = v.objectives || [];
+  const cks = v.checkpoints || [];
+  const judgedA = objs.filter((o) => o.grade !== null && o.grade !== undefined).length;
+  const judgedC = cks.filter((k) => k.grade !== null && k.grade !== undefined).length;
+  const num1 = (x) => (x === null || x === undefined ? '未定' : num(x, 3));
+  const rng = (c.F !== null && c.F_hi !== null && c.F_hi - c.F > 1e-9)
+    ? `<b>[${num(c.F, 3)}, ${num(c.F_hi, 3)}]</b>` : num1(c.F);
+
+  const gradeCell = (row, kind) => `<select class="mini" data-kind="${kind}" data-tid="${esc(row.id)}"
+      data-code="${esc(row.code)}">
+      ${A_GRADES.map(([val, label]) =>
+    `<option value="${val}" ${String(row.grade ?? '') === val ? 'selected' : ''}>${label}</option>`).join('')}
+    </select>
+    <div class="tiny muted">${row.auto ? `自动 · 置信度 ${num(row.confidence, 2)}` : (row.grade === null || row.grade === undefined ? '未判' : '人工')}
+      ${row.start_s !== null && row.start_s !== undefined ? ` · ${_clock(row.start_s)}–${_clock(row.end_s)}` : ''}</div>
+    ${row.quote ? `<div class="tiny muted" title="${esc(row.quote)}">「${esc(String(row.quote).slice(0, 28))}…」</div>` : ''}`;
+
+  const objRows = objs.map((o) => `<tr>
+      <td><b>${esc(o.code)}</b><div class="tiny muted">w=${num(o.weight, 2)}</div></td>
+      <td class="small">${esc(o.text || '')}${o.approved ? '' : ' ' + badge('未批准', 'warn')}</td>
+      <td>${gradeCell(o, 'objective')}</td>
+      <td class="num tiny">${o.v_j === null || o.v_j === undefined ? '—' : num(o.v_j, 3)}</td>
+    </tr>`).join('');
+
+  const ckRows = cks.map((k) => `<tr>
+      <td><b>${esc(k.objective_code)}/${esc(k.code)}</b><div class="tiny muted">q=${num(k.weight, 2)}</div></td>
+      <td class="small">${esc(k.criterion || '')}</td>
+      <td>${gradeCell(k, 'checkpoint')}</td>
+    </tr>`).join('');
+
+  // 段表是「草稿 → 保存」两段式：自动切段只生成候选（不写库），人改完标签再保存。
+  // 草稿放在 A_SEG_DRAFT 里，所以任何一次重绘都不会丢掉未保存的改动。
+  let draft = A_SEG_DRAFT.get(sid);
+  if (!draft) {
+    draft = (v.segments && v.segments.rows || []).map((s) => ({
+      key: s.id, label: s.label, start_s: s.start_s, end_s: s.end_s,
+      note: s.note, saved: true }));
+  }
+  A_SEG_DRAFT.set(sid, draft);
+  const segRows = draft.map((s, i) => {
+    const dur = (Number(s.end_s) || 0) - (Number(s.start_s) || 0);
+    return `<tr>
+      <td><select class="mini" data-seg-label="${i}">
+        ${['R', 'O', 'M'].map((x) => `<option ${s.label === x ? 'selected' : ''}>${x}</option>`).join('')}
+      </select></td>
+      <td><input type="number" step="any" data-seg-start="${i}" value="${s.start_s ?? ''}" style="width:90px"></td>
+      <td><input type="number" step="any" data-seg-end="${i}" value="${s.end_s ?? ''}" style="width:90px"></td>
+      <td class="tiny muted">${_clock(s.start_s)}–${_clock(s.end_s)} · ${num(dur > 0 ? dur : 0, 0)} s
+        ${s.saved ? '' : ' · <b>未保存</b>'}</td>
+      <td class="tiny muted">${esc(s.note || '')}</td>
+      <td><button class="mini" data-seg-del="${i}">删</button></td>
+    </tr>`;
+  }).join('');
+
+  const missing = (v.missing || []).slice(0, 6);
+  // 没有时段就不写提示：F 是系统量，缺就显示「—」，不需要一句话解释它为什么是空的。
+  const fNote = c.bounded
+    ? `F 有界（M=${num(sums.M, 0)} s > 0）：按规范<b>只出区间</b>，不给点分`
+    : '';
+
+  el.innerHTML = `<div class="hr"></div>
+    <div class="row"><b class="small">A 的证据链</b>
+      <span class="tiny muted">开场窗 ${num(win.w_s, 1)} s（自开课点起算，{${num(win.t_s, 0)} s}×0.10 与 300 s 取小）
+        · 窗内教师话语 ${esc(win.teacher_utterances ?? 0)} 句</span>
+      <span class="spacer"></span>
+      <button class="mini" id="btn-a-auto">自动判级</button>
+      <button class="mini" id="btn-a-seg-suggest">自动切段</button>
+      <button class="mini" id="btn-a-seg-add">加时段</button>
+      <button class="mini" id="btn-a-seg-save">保存时段</button>
+    </div>
+    <div class="tiny muted" style="margin-top:4px">自动判级读「已核对转写 + 课件文字层」：
+      覆盖率 ${Math.round((cov.ratio || 0) * 100)}%（${esc(cov.basis || '—')}）、
+      窗内可判语音 ${Math.round((st.window || {}).coverage * 100) || 0}%、
+      课件 ${esc(cw.pages ?? 0)} 页${cw.available ? '' : `（${esc(cw.note || '无可用文字层')}）`}。
+      阈值是工程初值（a_full=${num((st.thresholds || {}).a_full, 2)}，c_full=${num((st.thresholds || {}).c_full, 2)}），
+      需用真实课堂校准；自动结果写成证据，人工随时可覆盖。</div>
+
+    ${objs.length ? `<div class="mt"><b class="small">目标告知等级 a_j（${judgedA}/${objs.length} 已判）</b>
+      <table class="tbl compact mt"><thead><tr><th>目标</th><th>原文</th><th>等级</th><th>v_j</th></tr></thead>
+      <tbody>${objRows}</tbody></table></div>`
+    : '<div class="axiom warn mt">本场次还没有目标与检查点：先在「目标与检查点」里建，A 的 U、V 都以它们为分母。</div>'}
+
+    ${cks.length ? `<div class="mt"><b class="small">检查点覆盖等级 c_jk（${judgedC}/${cks.length} 已判）</b>
+      <table class="tbl compact mt"><thead><tr><th>检查点</th><th>判据</th><th>等级</th></tr></thead>
+      <tbody>${ckRows}</tbody></table></div>` : ''}
+
+    <div class="mt"><b class="small">聚焦时段 R/O/M（同一维度不得重叠，重叠即按 AX09 拦截）</b>
+      <div class="tiny muted" style="margin-top:2px">「自动切段」把有教师讲授的时段切出来并默认标 R
+        （系统只认得出「在讲」，认不出「离题」）；把离题的改为 O、待定的改为 M，再点「保存时段」。
+        保存后 F 才有值，A 才出点分。</div>
+      ${segRows ? `<table class="tbl compact mt"><thead><tr><th>类</th><th>起(s)</th><th>止(s)</th><th>时长</th><th>说明</th><th></th></tr></thead>
+        <tbody>${segRows}</tbody></table>` : '<div class="tiny muted">还没有时段。R=确认讲授且相关，O=讲授但离题，M=讲授但相关性待定（只进区间）。</div>'}
+      <div class="tiny muted mt">R ${num(sums.R, 0)} s · O ${num(sums.O, 0)} s · M ${num(sums.M, 0)} s · 分母 E0 ${num(sums.E, 0)} s</div>
+    </div>
+
+    <div class="mt"><b class="small">计算结果</b>
+      <div class="tiny">U = ${num1(c.U)} · V = ${num1(c.V)} · F = ${rng}
+        <span class="muted">→ S_A = 100×(0.15U+0.60V+0.25F)</span></div>
+      ${fNote ? `<div class="tiny muted">${fNote}</div>` : ''}
+      ${missing.length ? `<div class="tiny muted">还缺：${missing.map(esc).join('；')}</div>` : ''}    </div>`;
+
+  const btnAuto = document.getElementById('btn-a-auto');
+  if (btnAuto) btnAuto.onclick = async () => {
+    btnAuto.disabled = true;
+    btnAuto.textContent = '判级中…';
+    try {
+      const r = await api.runAAuto(sid);
+      toast(`自动判级完成：新增/更新 ${r.created ?? 0} 条证据`);
+      fillAudioA(sid);
+    } catch (e) {
+      toast(e.message, true);
+      btnAuto.disabled = false;
+      btnAuto.textContent = '自动判级';
+    }
+  };
+
+  // 等级：改一个存一个（不要求整表重存；漏存的等级会让 U/V 停在"未判"）
+  el.querySelectorAll('select[data-tid]').forEach((sel) => {
+    sel.onchange = async () => {
+      const row = (sel.dataset.kind === 'objective' ? objs : cks)
+        .find((x) => String(x.id) === sel.dataset.tid);
+      const item = { target_kind: sel.dataset.kind, target_id: sel.dataset.tid,
+                     grade: sel.value === '' ? null : Number(sel.value) };
+      // 证据必须带时码（AX07）：自动证据沿用它的时码，人工证据默认取整段的前 60 s
+      const s = row && row.start_s !== null && row.start_s !== undefined ? row.start_s : 0;
+      const e = row && row.end_s !== null && row.end_s !== undefined ? row.end_s : 60;
+      if (sel.value !== '') { item.start_s = s; item.end_s = e; }
+      try {
+        await api.saveAGrades(sid, [item]);
+        fillAudioA(sid);
+      } catch (err) { toast(err.message, true); }
+    };
+  });
+
+  // 草稿与输入框双向同步：改了就写回草稿，重绘不会丢
+  el.querySelectorAll('[data-seg-label]').forEach((sel) => {
+    sel.onchange = () => { const r = draft[Number(sel.dataset.segLabel)]; if (r) { r.label = sel.value; r.saved = false; } };
+  });
+  el.querySelectorAll('[data-seg-start]').forEach((inp) => {
+    inp.oninput = () => { const r = draft[Number(inp.dataset.segStart)]; if (r) { r.start_s = inp.value; r.saved = false; } };
+  });
+  el.querySelectorAll('[data-seg-end]').forEach((inp) => {
+    inp.oninput = () => { const r = draft[Number(inp.dataset.segEnd)]; if (r) { r.end_s = inp.value; r.saved = false; } };
+  });
+
+  const segSuggest = document.getElementById('btn-a-seg-suggest');
+  if (segSuggest) segSuggest.onclick = async () => {
+    segSuggest.disabled = true;
+    segSuggest.textContent = '切段中…';
+    try {
+      const r = await api.suggestASegments(sid);
+      const rows = (r.rows || []).map((x) => ({ label: x.label, start_s: x.start_s, end_s: x.end_s,
+                                               note: x.note, saved: false }));
+      if (!rows.length) {
+        toast(r.reason || '没有可切的讲授段', true);
+        segSuggest.disabled = false; segSuggest.textContent = '自动切段';
+        return;
+      }
+      A_SEG_DRAFT.set(sid, rows);
+      toast(`切出 ${rows.length} 段（共 ${Math.round(rows.reduce((a, x) => a + (x.end_s - x.start_s), 0) / 60)} min），改完标签点「保存时段」`);
+      fillAudioA(sid);
+    } catch (e) {
+      toast(e.message, true);
+      segSuggest.disabled = false; segSuggest.textContent = '自动切段';
+    }
+  };
+
+  const segAdd = document.getElementById('btn-a-seg-add');
+  if (segAdd) segAdd.onclick = () => {
+    const last = draft.length ? Number(draft[draft.length - 1].end_s) || 0 : 0;
+    draft.push({ label: 'R', start_s: Math.round(last), end_s: Math.round(last) + 60, note: '', saved: false });
+    fillAudioA(sid);
+  };
+  el.querySelectorAll('[data-seg-del]').forEach((b) => {
+    b.onclick = () => {
+      draft.splice(Number(b.dataset.segDel), 1);
+      fillAudioA(sid);
+    };
+  });
+  const segSave = document.getElementById('btn-a-seg-save');
+  if (segSave) segSave.onclick = async () => {
+    const rows = draft.map((s) => ({
+      label: s.label,
+      start_s: Number(s.start_s),
+      end_s: Number(s.end_s),
+      note: s.note,
+    }));
+    try {
+      await api.saveASegments(sid, rows);
+      A_SEG_DRAFT.delete(sid);
+      toast('时段已保存，点「执行评价」刷新 A 的分数');
+      fillAudioA(sid);
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
 // 检查点召回：把「最像这个判据的教师原话」按时码排出来，供人判 c_jk。
 // 明确写死一句「不写分」：余弦是排序手段，不是覆盖判定。
 function _clock(s) {
@@ -963,23 +1212,141 @@ async function fillRetrieval(sid) {
   };
 }
 
+// ---------------- 音频 B2/B3/B4/B5/C1：评分明细 ----------------
+// 这五项在规范里都是「逐单元判定后取均值/比例」。此前界面只给一个 x 输入框，
+// 等于让人先自己算好均值再填：分出来了，但说不清是哪几个单元来的，也抽检不了。
+// 现在逐条明细落 GradeUnit，x 由后端汇总成 system 量；表里没有行，就没有 x。
+const UNIT_CODES = ['B2', 'B3', 'B4', 'B5', 'C1'];
+const UNIT_COLS = {
+  B2: [['unit_code', '焦点'], ['start_s', '起(s)'], ['end_s', '止(s)'], ['grade', '等级']],
+  B3: [['unit_code', '批次'], ['n_ref', 'N'], ['n_sub', 'S'], ['n_del', 'D'], ['n_ins', 'I'], ['n_correct', 'C']],
+  B4: [['unit_code', '单元'], ['start_s', '起(s)'], ['end_s', '止(s)'], ['grade', '等级']],
+  B5: [['unit_code', '单元'], ['start_s', '起(s)'], ['end_s', '止(s)'], ['m_i', 'm_i'], ['e_json', '逐行为等级']],
+  C1: [['unit_code', '批次'], ['n_ref', '候选'], ['n_correct', '确认']],
+};
+const UNIT_TITLE = { B2: '焦点', B3: '听写批次', B4: '语义单元', B5: '讲解单元', C1: '核查批次' };
+const UNIT_HINT = {
+  B2: '逐焦点回听给 b_i，再取均值',
+  B3: 'N=参考词次，S/D=替代/遗漏，I=插入单列；C=N−S−D',
+  B4: '逐语义单元给 f_i；D_rep 只作诊断',
+  B5: 'm_i=适用行为数，行为等级按顺序逗号分隔（如 1,1,0.5）',
+  C1: '候选=检出的可疑事件数，确认=回听裁定数；权重 0',
+};
+const UNIT_NUM = ['start_s', 'end_s', 'm_i', 'n_ref', 'n_correct', 'n_sub', 'n_del', 'n_ins'];
+
+function unitCell(code, key, row) {
+  let v = row && row[key] !== null && row[key] !== undefined ? String(row[key]) : '';
+  // 行为等级是 1/0.5 这种小值：库里若存成 1.0，表格里看一串 1.0 很吵，显示时抹平
+  if (key === 'e_json') v = v.replace(/(\d)\.0+(?![.\d])/g, '$1');
+  if (key === 'grade') {
+    return `<select class="mini">${[['', '—'], ['0', '0'], ['0.5', '0.5'], ['1', '1']]
+      .map(([val, label]) => `<option value="${val}"${v === val ? ' selected' : ''}>${label}</option>`).join('')}</select>`;
+  }
+  const w = key === 'e_json' ? 140 : (key === 'unit_code' ? 84 : 62);
+  return `<input type="text" value="${esc(v)}" style="width:${w}px">`;
+}
+
+function unitRowHtml(code, row) {
+  const tds = UNIT_COLS[code].map(([k]) => `<td>${unitCell(code, k, row)}</td>`).join('');
+  return `<tr>${tds}<td><button class="mini" data-unit-del="1">删</button></td></tr>`;
+}
+
+function unitsSumLine(code, view) {
+  const f = (view && view.facts) || {};
+  const x = f.x === null || f.x === undefined ? '—' : num(f.x, 4);
+  if (code === 'C1') {
+    return `候选 ${f.N_cand || 0} · 确认 ${f.N_conf || 0} · 状态 <b>${esc(f.status || 'no_data')}</b>`;
+  }
+  if (code === 'B3') {
+    return `批次 ${f.n || 0} · ΣN ${f.N || 0} · ΣC ${f.C || 0} · ΣS ${f.S || 0} · ΣD ${f.D || 0} · ΣI ${f.I || 0} → x = <b>${x}</b>`;
+  }
+  const extra = code === 'B5' && f.insufficient
+    ? `　（${f.insufficient} 个单元缺适用行为数，未计入）` : '';
+  return `单元 ${f.n || 0} · Σ等级 ${f.sum == null ? '—' : num(f.sum, 3)} → x = <b>${x}</b>${extra}`;
+}
+
+function unitsPanelHtml(code, view) {
+  const rows = (view && view.rows) || [];
+  const cols = UNIT_COLS[code];
+  const autoN = rows.filter((r) => r.source === 'auto').length;
+  // 自动判定的行要看得见：否则用户以为这些等级是他自己录的，出了问题也无从追。
+  const autoTag = autoN
+    ? `<span class="tiny" style="color:#0369a1">· 其中 ${autoN} 行由系统自动判定（规则基线，可直接改；改完保存即转人工）</span>`
+    : '';
+  return `<div class="mt" data-units="${code}">
+    <div class="row"><b class="small">评分明细 · ${UNIT_TITLE[code]}</b><span class="spacer"></span>
+      <button class="mini" data-unit-prefill="${code}">预填候选</button>
+      <button class="mini" data-unit-add="${code}">加一行</button>
+      <button class="mini" data-unit-save="${code}">保存明细</button></div>
+    <div class="tiny muted" style="margin-top:2px">${UNIT_HINT[code]} ${autoTag}</div>
+    <table class="tbl compact mt"><thead><tr>${cols.map(([, t]) => `<th>${t}</th>`).join('')}<th></th></tr></thead>
+      <tbody>${rows.map((r) => unitRowHtml(code, r)).join('')}</tbody></table>
+    <div class="tiny muted mt">${unitsSumLine(code, view)}</div>
+  </div>`;
+}
+
+function collectUnits(code) {
+  const box = document.querySelector(`[data-units="${code}"]`);
+  if (!box) return [];
+  const keys = UNIT_COLS[code].map(([k]) => k);
+  const out = [];
+  box.querySelectorAll('tbody tr').forEach((tr) => {
+    const cells = tr.querySelectorAll('input,select');
+    const row = {};
+    let empty = true;
+    keys.forEach((k, i) => {
+      const v = cells[i] ? String(cells[i].value).trim() : '';
+      if (v !== '') empty = false;
+      row[k] = v === '' ? null : v;
+    });
+    if (!empty) out.push(row);
+  });
+  return out;
+}
+
+function firstBadUnit(code, rows) {
+  // 预填只铺了骨架，等级/听写结果是人判的。这里先在前端挡一道，
+  // 免得把「空等级」当成「默认满分」提交上去。
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    const n = i + 1;
+    if ((code === 'B2' || code === 'B4') && (r.grade === null || r.grade === '')) {
+      return `第 ${n} 行还没选等级（0 / 0.5 / 1）`;
+    }
+    if (code === 'B3' && (r.n_sub === null || r.n_del === null)) {
+      return `第 ${n} 行还没填听写结果：替代 S 与遗漏 D 必须由听者填（留空会被当作 0，即"完全听懂"）`;
+    }
+    if (code === 'B5' && (!r.m_i || !r.e_json)) {
+      return `第 ${n} 行还没填 m_i 或逐行为等级`;
+    }
+    if (code === 'C1' && r.n_ref === null) {
+      return `第 ${n} 行还没填候选数`;
+    }
+  }
+  return '';
+}
+
 async function tabInputs(body, sid) {
   const domain = APP.domain;
-  const [ready, saved] = await Promise.all([api.readiness(sid, domain), api.inputs(sid, null, domain)]);
+  const [ready, saved, units] = await Promise.all([
+    api.readiness(sid, domain), api.inputs(sid, null, domain),
+    domain === 'audio' ? api.audioUnits(sid).catch(() => null) : Promise.resolve(null),
+  ]);
   const byInd = {};
   (saved.rows || []).forEach((r) => { (byInd[r.indicator_code] = byInd[r.indicator_code] || {})[r.var] = r; });
   const cards = ready.indicators.map((ind) => {
     const vals = byInd[ind.code] || {};
     const parts = ind.parts.length ? ind.parts : [];
-    // A 的逐目标/逐检查点等级单独收进折叠块：它一项就有二十来个输入框，
-    // 摊在卡片主体里会把其余指标挤到屏幕外，而 U/V/F 三个汇总值才是主输入。
-    const main = parts.filter((p) => !p.grade);
-    const grades = parts.filter((p) => p.grade);
-    // 只有存在人工项才给「保存」：一张全自动的卡片上放保存按钮，
-    // 点下去只会把已经算好的值原样再存一遍，徒增误解。
-    const hasManual = main.some((p) => !p.auto) || grades.length > 0;
+    // A 的逐目标/逐检查点等级已经改成「证据驱动」：等级落在 Evidence 上，
+    // 走 /audio/a/grades 与 /audio/a/auto（见下方 A 面板），这里只剩 U/V/F 三个合成量。
+    const main = parts;
+    const hasManual = main.some((p) => !p.auto);
     const row = (p, unitNote) => {
-      const cur = vals[p.var]?.value;
+      // 系统量只认 system 来源：库里可能残留旧版本手填的 x（那时允许直接填均值），
+      // 它已经不参与计算了，只读块若还显示这个数，就是在拿一个过期值冒充系统结果。
+      const src = vals[p.var]?.source;
+      const stale = p.auto && src && src !== 'system';
+      const cur = stale ? null : vals[p.var]?.value;
       // 系统算出来的量不给输入框：这数由转写/时码/上游等级唯一决定，
       // 允许手改会变成「人编一个值再让系统照着折分」。
       if (p.auto) {
@@ -998,16 +1365,15 @@ async function tabInputs(body, sid) {
       </div>`;
     };
     const inputs = main.map((p) => row(p)).join('');
-    const gradeBox = grades.length ? `<details class="mt"><summary class="tiny muted">
-        逐项目标/检查点等级（${grades.length} 项，取值 0 / 0.5 / 1；已填 ${grades.filter((p) => vals[p.var]?.value !== undefined && vals[p.var]?.value !== null).length} 项）</summary>
-        <div class="tiny muted" style="margin:4px 0 6px">按规范 a_j、c_jk 由人判定，系统按权重汇总成 U、V；这里不填则 U、V 留空，A 只报区间或不出分。</div>
-        ${grades.map((p) => row(p, '0/0.5/1')).join('')}</details>` : '';
-    const missingMain = (ind.missing || []).filter((v) => !String(v).startsWith('a:') && !String(v).startsWith('c:'));
-    const missingGrade = (ind.missing || []).filter((v) => String(v).startsWith('a:') || String(v).startsWith('c:'));
-    const gateBoxes = (ind.gates || []).map((g) => `<label class="tiny" style="display:flex;gap:6px;align-items:flex-start;margin-top:4px">
+    const missingMain = (ind.missing || []);
+    const gateBoxes = (ind.gates || []).map((g) => (g.auto ? '' : `<label class="tiny" style="display:flex;gap:6px;align-items:flex-start;margin-top:4px">
       <input type="checkbox" data-gate="${g.code}" data-ind="${ind.code}" style="width:auto;margin-top:3px">
-      <span>${esc(g.code)} ${esc(g.when)}</span></label>`).join('');
-    return `<div class="ind-card" id="ind-${esc(ind.code)}" data-code="${esc(ind.code)}">
+      <span>${esc(g.code)} ${esc(g.when)}</span></label>`)).join('');
+    // A 的面板里有两张二十来行的表：放在半宽卡片里会被挤成一条，给它通栏。
+    // B3（6 列）与 B5（3 列但行为等级是长文本）同理，半宽放不下。
+    const wide = (domain === 'audio' && ['A', 'B3', 'B5'].includes(ind.code))
+      ? ' style="grid-column:1/-1"' : '';
+    return `<div class="ind-card" id="ind-${esc(ind.code)}" data-code="${esc(ind.code)}"${wide}>
       <div class="top">
         <div><span class="ind-code g${ind.group}">${esc(ind.code)}</span>
           <span class="ind-name">${esc(ind.name)}</span></div>
@@ -1015,14 +1381,21 @@ async function tabInputs(body, sid) {
       </div>
       <div class="ind-w">权重 ${num(ind.weight, 2)} · ${esc(ind.type)} · ${esc(ind.state === 'auto' ? '可自动取数' : ind.state === 'ready' ? '已齐备' : ind.state === 'blocked' ? '需外部模型' : '待录入')}</div>
       ${ind.state === 'blocked' ? `<div class="gate">${esc(ind.impl_reason || '')}</div>` : ''}
-      ${inputs ? `<div class="mt">${inputs}</div>` : '<div class="tiny muted mt">该项无子变量（核查项/单值指标）</div>'}
-      ${gradeBox}
+      ${inputs ? `<div class="mt">${inputs}</div>`
+        : (domain === 'audio' && ind.code === 'C1'
+          ? '<div class="tiny muted mt">核查项没有子变量：在下方登记候选批次与确认数即可。</div>'
+          : '<div class="tiny muted mt">该项无子变量（核查项/单值指标）</div>')}
+      ${(domain === 'audio' && UNIT_CODES.includes(ind.code))
+        ? unitsPanelHtml(ind.code, units && units.units ? units.units[ind.code] : null) : ''}
       ${missingMain.length ? `<div class="tiny muted mt">缺：${missingMain.join('、')}</div>` : ''}
-      ${missingGrade.length ? `<div class="tiny muted mt">待判等级 ${missingGrade.length} 项（见上方折叠块）</div>` : ''}
       ${gateBoxes ? `<details class="mt"><summary class="tiny muted">门禁条件（勾选表示已确认触发）</summary>${gateBoxes}</details>` : ''}
-      ${(domain === 'audio' && ind.code === 'A') ? '<div id="retrieval-A" class="mt"></div>' : ''}
+      ${(domain === 'audio' && ind.code === 'A') ? '<div id="audio-a-box" class="mt"></div>' : ''}
       ${hasManual ? `<div class="row mt"><button class="mini" data-save="${ind.code}">保存</button></div>`
-        : '<div class="tiny muted mt">该项没有人工输入项：数值由评价时自动取数（要改请改转写或上游等级）。</div>'}
+        : (domain === 'audio' && ind.code === 'A'
+          ? '<div class="tiny muted mt">U/V/F 由证据链与 R/O/M 时段决定，不接受直接填写；改下方面板里的等级或时段即可。</div>'
+          : (domain === 'audio' && UNIT_CODES.includes(ind.code)
+            ? '<div class="tiny muted mt">x 由下方评分明细汇总，不接受直接填写；改一条明细即改 x。</div>'
+            : '<div class="tiny muted mt">该项没有人工输入项：数值由评价时自动取数（要改请改转写或上游等级）。</div>'))}
     </div>`;
   }).join('');
 
@@ -1039,14 +1412,69 @@ async function tabInputs(body, sid) {
     </div></div>
     <div class="panel mb"><div class="panel-b">
       <div class="row">
-        <button class="primary" id="btn-eval">计算${domain === 'video' ? '视频' : '音频'}域评价</button>
+        <button class="primary" id="btn-eval" title="预处理 → 转写（缺则自动上云 ASR）→ 判级 → 切段 → 逐项判定 → 算分，一次跑完；B3、C1 按规范不自动">一键跑完${domain === 'video' ? '视频' : '音频'}域评价</button>
         <span class="small muted">计算会先取数、再过门禁、再折分，最后落库并给出覆盖率与短板。</span>
       </div>
       <div id="eval-log" class="mt"></div>
     </div></div>
     <div class="grid g2">${cards}</div>`;
 
-  if (domain === 'audio') fillRetrieval(sid);
+  if (domain === 'audio') { fillAudioA(sid); fillRetrieval(sid); }
+
+  // 明细表：加行/删行只动 DOM，点「保存明细」才落库（与 A 的段表同一套心智）。
+  // 不逐行自动保存——录一批单元时中间态不该反复写库。
+  document.querySelectorAll('[data-unit-add]').forEach((b) => {
+    b.onclick = () => {
+      const code = b.dataset.unitAdd;
+      const tb = document.querySelector(`[data-units="${code}"] tbody`);
+      if (tb) tb.insertAdjacentHTML('beforeend', unitRowHtml(code, {}));
+    };
+  });
+  // 预填候选：系统只铺时码/参考词次/线索，等级留空——b_i / f_i / e_ih 是教学判断，
+  // 替人填就是替人下结论；B3 若预填 S/D=0，x 会直接变 1.000 的假满分。
+  document.querySelectorAll('[data-unit-prefill]').forEach((b) => {
+    b.onclick = async () => {
+      const code = b.dataset.unitPrefill;
+      try {
+        const r = await api.suggestAudioUnits(sid, code);
+        const rows = r.rows || [];
+        const box = document.querySelector(`[data-units="${code}"]`);
+        const tb = box && box.querySelector('tbody');
+        if (!tb) return;
+        if (!rows.length) { toast(r.reason || '没有可预填的候选', true); return; }
+        tb.innerHTML = rows.map((x) => unitRowHtml(code, x)).join('');
+        let tag = box.querySelector('[data-draft-tag]');
+        if (!tag) {
+          tag = document.createElement('div');
+          tag.dataset.draftTag = '1';
+          tag.className = 'tiny';
+          tag.style.cssText = 'margin-top:4px;color:#b45309';
+          box.insertBefore(tag, box.lastElementChild);
+        }
+        tag.textContent = `已预填 ${rows.length} 行草稿（未保存）。${r.reason || ''}`;
+        toast(`已预填 ${rows.length} 行，判完等级再点「保存明细」`);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  document.querySelectorAll('[data-units]').forEach((box) => {
+    box.addEventListener('click', (ev) => {
+      const del = ev.target.closest('[data-unit-del]');
+      if (del) del.closest('tr').remove();
+    });
+  });
+  document.querySelectorAll('[data-unit-save]').forEach((b) => {
+    b.onclick = async () => {
+      const code = b.dataset.unitSave;
+      try {
+        const rows = collectUnits(code);
+        const bad = firstBadUnit(code, rows);
+        if (bad) { toast(bad, true); return; }
+        await api.saveAudioUnits(sid, code, rows);
+        toast(`${code} 明细已保存，点「一键跑完音频域评价」刷新分数`);
+        tabInputs(body, sid);
+      } catch (e) { toast(e.message, true); }
+    };
+  });
   document.getElementById('d-video').onclick = () => { APP.domain = 'video'; tabInputs(body, sid); };
   document.getElementById('d-audio').onclick = () => { APP.domain = 'audio'; tabInputs(body, sid); };
 
@@ -1073,25 +1501,31 @@ async function tabInputs(body, sid) {
     };
   });
 
-  document.getElementById('btn-eval').onclick = async () => {
+  document.getElementById('btn-eval').onclick = async (e) => {
+    const btn = e.currentTarget;
     const log = document.getElementById('eval-log');
-    log.innerHTML = '<div class="small muted">计算中…</div>';
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '正在跑全流程…';
     try {
-      const r = await api.evaluate(sid, domain);
-      const c = r.composite;
-      log.innerHTML = `<div class="panel" style="box-shadow:none">
+      await runAutoFlow(sid, domain, log, (r) => {
+        const c = r.composite || {};
+        return `<div class="panel mt" style="box-shadow:none">
         <div class="panel-b">
           <div class="row"><h3 style="margin:0">C = ${num(c.coverage_c, 3)}</h3>
-            <h3 style="margin:0">W = ${c.total_w === null || c.total_w === undefined ? '<span class="muted">空</span>' : wOrNull(c.total_w, 1)}</h3>${gradeBadge(c.grade)}</div>
+            <h3 style="margin:0">${domain === 'audio' ? 'P' : 'W'} = ${c.total_w === null || c.total_w === undefined ? '<span class="muted">空</span>' : wOrNull(c.total_w, 1)}</h3>${gradeBadge(c.grade)}</div>
           <div class="small muted mt">${esc(c.grade_note || '')}</div>
           ${list(c.short_board).length ? `<div class="mt">${list(c.short_board).map((x) => badge('短板 ' + x.rule, 'warn')).join(' ')}</div>` : ''}
           ${c.missing?.length ? `<div class="mt">${c.missing.map((m) => `<div class="axiom warn"><b>${esc(m.code)}</b> ${esc(m.availability)}：${esc(m.reason || '')}</div>`).join('')}</div>` : ''}
-        </div></div>`;
-      APP.tab[sid] = 'results';
-      setTimeout(() => viewSessionDetail({ sid }), 900);
-    } catch (e) {
-      log.innerHTML = `<div class="axiom err">${esc(e.message)}</div>`;
-    }
+          <div class="row mt"><span class="tiny muted">本次重算 ${esc(r.ran_at || '')} · 用时 ${r.elapsed_s === undefined ? '—' : r.elapsed_s} 秒 · 结果已落库（草稿）</span>
+            <span class="spacer"></span>
+            <a class="mini btn" href="#/sessions/${sid}?tab=results&d=${domain}">查看逐项结果 →</a></div>
+        </div></div>` + changesPanel(r);
+      });
+      toast('已重算完成，结果已更新');
+    } catch (err) {
+      toast(err.message, true);
+    } finally { btn.disabled = false; btn.textContent = old; }
   };
 }
 
@@ -1517,6 +1951,83 @@ const AVAIL_TEXT = { scored: '已计分', interval: '仅区间', not_observed: '
 // 原始量单位：库里存的是规范化记号（ratio），界面上给人看的是中文
 const UNIT_TEXT = { ratio: '比值', ratio_pct: '比例', count: '次', s: '秒', score: '分', ratio_interval: '比值' };
 
+// 一键全流程的步骤条：能自动的标"完成"，做不了的标"等待"并把原因写清，
+// 让人一眼看出卡在哪一环（通常是转写），而不是只看到一屏"缺测"。
+function stepsRows(steps) {
+  return (steps || []).map((s) => {
+    const kind = s.ok ? (s.skipped ? 'gray' : 'ok') : (s.skipped ? 'warn' : 'bad');
+    const tag = s.ok ? (s.skipped ? '已就绪' : '完成') : (s.skipped ? '等待' : '失败');
+    return `<div class="row" style="align-items:flex-start;border-bottom:1px solid var(--line-2);padding:6px 0">
+      <div style="min-width:88px"><b class="small">${esc(s.step)}</b></div>
+      <div class="tiny muted" style="flex:1;padding-right:8px">${esc(s.detail || '')}</div>
+      <div>${badge(tag, kind)}</div>
+    </div>`;
+  }).join('');
+}
+
+function flowSteps(steps, elapsed) {
+  if (!Array.isArray(steps) || !steps.length) return '';
+  const waiting = steps.filter((s) => !s.ok && s.skipped).length;
+  const failed = steps.filter((s) => !s.ok && !s.skipped).length;
+  return `<div class="panel mt"><div class="panel-b">
+    <div class="row"><b class="small">一键全流程</b><span class="spacer"></span>
+      <span class="tiny muted">${elapsed ? `共 ${elapsed} 秒` : ''}</span></div>
+    <div class="mt">${stepsRows(steps)}</div>
+    ${failed ? `<div class="axiom err mt">有 ${failed} 步失败，先看它写的原因再重试。</div>` : ''}
+    ${!failed && waiting ? '<div class="tiny muted mt">标「等待」的步骤缺外部输入（例如目标未批准、门禁未确认），其余环节已跑完；补齐后再点一次即可，已有结果会覆盖。</div>' : ''}
+  </div></div>`;
+}
+
+// 一键流程的实跑器：起后台任务 → 每 1.2 秒拉一次进度 → 边跑边显示步骤。
+// 之所以不直接等 HTTP 返回：缺转写时会真的上云跑 ASR（89 分钟的课要 5–8 分钟），
+// 同步请求就是一个几分钟不动的转圈，既看不见卡在哪，也容易被浏览器判超时。
+async function runAutoFlow(sid, domain, box, onDone) {
+  box.innerHTML = `<div class="panel mt"><div class="panel-b">
+    <div class="row"><b class="small">一键全流程 · ${domain === 'audio' ? '音频域' : '视频域'}</b>
+      <span class="spacer"></span><span class="tiny muted" data-elapsed>0 秒</span></div>
+    <div class="small mt" data-note>正在启动…</div>
+    <div class="score-bar mt"><i data-bar style="width:3%"></i></div>
+    <div class="mt" data-live></div></div></div>`;
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    const el = box.querySelector('[data-elapsed]');
+    if (el) el.textContent = `${Math.round((Date.now() - t0) / 1000)} 秒`;
+  }, 1000);
+  const paint = (st) => {
+    const n = box.querySelector('[data-note]');
+    if (n) n.textContent = st.note || '处理中…';
+    const b = box.querySelector('[data-bar]');
+    if (b) b.style.width = `${Math.max(3, Math.min(100, st.pct || 3))}%`;
+    const live = box.querySelector('[data-live]');
+    if (live) live.innerHTML = stepsRows(st.steps);
+  };
+  let job = null;
+  try {
+    const started = await api.autoFlowStart(sid, domain);
+    job = started.job;
+    for (;;) {
+      const st = (await api.autoFlowJob(sid, job.id)).job;
+      paint(st);
+      if (st.state !== 'running') { job = st; break; }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  } finally { clearInterval(tick); }
+
+  if (job && job.state === 'done') {
+    const r = job.result || {};
+    r.job_id = job.id;
+    r.elapsed_s = r.elapsed_s === undefined ? job.elapsed_s : r.elapsed_s;
+    box.innerHTML = flowSteps(r.steps, job.elapsed_s);
+    if (onDone) box.insertAdjacentHTML('beforeend', onDone(r));
+    return r;
+  }
+  const msg = (job && (job.error || job.note)) || '流程失败：没有拿到任务状态';
+  box.innerHTML = `<div class="panel mt"><div class="panel-b">
+    ${flowSteps((job && job.steps) || [], job && job.elapsed_s)}
+    <div class="axiom err">${esc(msg)}</div></div></div>`;
+  throw new Error(msg);
+}
+
 // 逐项结果表：每一行都给出这一项自己的评价（后端 verdict 生成的中文说明），
 // 而不是只有一行 C/W 汇总——汇总只说明"出了多少分"，说不清"哪一项拖了后腿"。
 function evalBreakdown(sid, domain, comp, results, note) {
@@ -1577,86 +2088,222 @@ function evalBreakdown(sid, domain, comp, results, note) {
     </div></div>`;
 }
 
-async function viewEvaluate() {
-  const list = await api.sessions('limit=50');
-  const sid = APP.evalSid || (list.rows[0] && list.rows[0].id);
-  APP.evalSid = sid;
-  if (!sid) { $view().innerHTML = '<div class="empty">还没有场次</div>'; return; }
-  const rows = list.rows.map((s) => `<tr class="${s.id === sid ? 'sel' : ''}" style="cursor:pointer" data-pick="${s.id}">
-    <td class="nw"><b>${esc(s.session_code)}</b></td><td class="small">${esc(s.title || '')}</td>
+// 「上次 → 本次」的逐项对照：同一份转写、同一组参数必然算出同一个分，
+// 所以「无变化」不是没算，而是重算后结果一致；有变化说明上游动过。
+// 有了这张表，点完按钮就不会再像"把数据库里的旧结果摆出来"。
+function changesPanel(r) {
+  const rows = r.changes || [];
+  if (!rows.length) return '';
+  const moved = rows.filter((x) => !['无变化', '两次数值相同（都为空）', '首次'].includes(x.tag)).length;
+  const fmt = (v) => (v === null || v === undefined ? '空' : num(v, 1));
+  const color = (x) => {
+    if (x.tag === '无变化' || x.tag === '两次数值相同（都为空）') return 'muted';
+    if (x.tag === '首次') return '';
+    return String(x.tag).startsWith('-') ? 'bad' : String(x.tag).startsWith('+') ? 'ok' : '';
+  };
+  return `<div class="panel mt"><div class="panel-b">
+    <div class="row"><b class="small">本次重算 vs 上次</b><span class="spacer"></span>
+      <span class="tiny muted">${esc(r.ran_at || '')} · 用时 ${r.elapsed_s === undefined ? '—' : r.elapsed_s} 秒${r.job_id ? ' · 运行号 ' + esc(r.job_id) : ''} · ${r.first_run ? '这是第一次算' : (moved ? moved + ' 项有变化' : '数值与上次一致')}</span></div>
+    <div class="panel-b tight mt"><table class="tbl compact"><thead><tr>
+      <th>指标</th><th class="num">上次</th><th class="num">本次</th><th>变化</th></tr></thead><tbody>
+      ${rows.map((x) => `<tr><td><b>${esc(x.code)}</b></td>
+        <td class="num">${fmt(x.before)}</td><td class="num"><b>${fmt(x.after)}</b></td>
+        <td><span class="small ${color(x)}">${esc(x.tag)}</span></td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="tiny muted mt">「无变化」说明这次确实按同一批证据重算过、结果与上次一致；
+      有变化说明上游（转写 / 明细 / 时段 / 参数）动过。两次的原始量与逐项评价见下方表格。</div>
+  </div></div>`;
+}
+
+// 列表上的「音 60.9 / 视 空」小标签：重算完要就地更新，不能停在旧数字上。
+function evaluateChips(evs) {
+  return (evs || [])
+    .map((e) => `<span class="chip">${e.domain === 'video' ? '视' : '音'} ${wOrNull(e.total_w, 1)}</span>`)
+    .join(' ') || '<span class="muted">—</span>';
+}
+
+// 评价执行页的骨架只铺一次；之后换场次/换域只替换三个容器，不重建整页。
+// 以前每次切换都把 #view 整个换掉（还先塞「加载中…」），所以会闪一下白屏。
+function evaluateShell() {
+  return `<div class="grid g2">
+      <div class="panel"><div class="panel-h"><h2>选择场次</h2>
+        <span class="small muted">点一行切换；当前场次会高亮</span></div>
+        <div class="panel-b tight"><table class="tbl"><thead><tr><th>场次号</th><th>标题</th><th>日期</th><th>已有评价</th></tr></thead>
+        <tbody id="ev-pick-body"></tbody></table></div></div>
+      <div class="panel" id="ev-ready"></div>
+    </div>
+    <div id="ev-out"></div>`;
+}
+
+function evaluatePickRows(rows, sid) {
+  return (rows || []).map((s) => `<tr class="${s.id === sid ? 'sel' : ''}" data-pick="${s.id}">
+    <td class="nw"><b>${esc(s.session_code)}</b>${s.id === sid ? ' <span class="chip on">当前</span>' : ''}</td>
+    <td class="small">${esc(s.title || '')}</td>
     <td class="nw">${esc(String(s.session_date || '').slice(0, 10))}</td>
-    <td>${(s.evaluations || []).map((e) => `<span class="chip">${e.domain === 'video' ? '视' : '音'} ${wOrNull(e.total_w, 1)}</span>`).join(' ') || '<span class="muted">—</span>'}</td>
+    <td class="nw">${evaluateChips(s.evaluations)}</td>
   </tr>`).join('');
-  const ready = await api.readiness(sid, APP.domain);
+}
+
+function evaluateReadyHtml(ready, cur) {
   // 只数计分项：C1 这类 0 权重核查项本来就不进 P/W，算进「可算」会虚高
   const stat = (st) => ready.indicators.filter((i) => Number(i.weight || 0) > 0 && i.state === st).length;
   // 就绪度每一行都能点：待录入 / 不可用 直接进那一项的录入卡（不再让人自己在长列表里找）
+  const sid = cur.id;
   const gotoInd = (i) => {
-    const st = i.state === 'ready' ? ['已齐备', 'ok'] : i.state === 'auto' ? ['可自动', 'info']
+    const stt = i.state === 'ready' ? ['已齐备', 'ok'] : i.state === 'auto' ? ['可自动', 'info']
       : i.state === 'blocked' ? ['不可用', 'bad'] : ['待录入', 'warn'];
     return `<a class="row-go" href="#/sessions/${sid}?tab=inputs&d=${APP.domain}&ind=${encodeURIComponent(i.code)}"
-      title="${st[0]}：打开 ${i.code} 的录入卡">${implBadge(i.impl_state)} ${badge(st[0], st[1])}</a>`;
+      title="${stt[0]}：打开 ${i.code} 的录入卡">${implBadge(i.impl_state)} ${badge(stt[0], stt[1])}</a>`;
   };
-  $view().innerHTML = `
-    <div class="grid g2">
-      <div class="panel"><div class="panel-h"><h2>选择场次</h2></div>
-        <div class="panel-b tight"><table class="tbl"><thead><tr><th>场次号</th><th>标题</th><th>日期</th><th>已有评价</th></tr></thead>
-        <tbody>${rows}</tbody></table></div></div>
-      <div class="panel"><div class="panel-h"><h2>就绪度</h2>
-        <span class="small muted">${esc(ready.scheme_version)}</span></div>
-        <div class="panel-b">
-          <div class="grid g2">
-            <div class="stat"><div class="k">可算</div><div class="v">${stat('ready') + stat('auto')}</div><div class="s">已齐备或可自动取数</div></div>
-            <div class="stat"><div class="k">待录入</div><div class="v">${stat('need_input')}</div><div class="s">缺子变量，需人工判定</div></div>
-            <div class="stat"><div class="k">需外部模型</div><div class="v">${stat('blocked')}</div><div class="s">如实标不适用，不编数值</div></div>
-            <div class="stat"><div class="k">参数集</div><div class="v">${ready.paramset_frozen ? '冻结' : '未冻结'}</div><div class="s">${esc(ready.paramset_version)}</div></div>
-          </div>
-          <div class="row mt">
-            <div class="chip ${APP.domain === 'video' ? 'on' : ''}" id="ev-video" style="cursor:pointer">视频域</div>
-            <div class="chip ${APP.domain === 'audio' ? 'on' : ''}" id="ev-audio" style="cursor:pointer">音频域</div>
-            <span class="spacer"></span>
-            <span class="tiny muted">点右侧任一状态可直达该指标的录入窗口</span>
-          </div>
-          <div class="mt">${ready.indicators.map((i) => `<div class="row" style="justify-content:space-between;border-bottom:1px solid var(--line-2);padding:5px 0">
-            <div><b>${esc(i.code)}</b> <span class="small">${esc(i.name)}</span></div>
-            <div>${gotoInd(i)}</div>
-          </div>`).join('')}</div>
-          <div class="row mt"><button class="primary" id="ev-run">计算${APP.domain === 'video' ? '视频' : '音频'}域评价</button></div>
-        </div></div>
-    </div>
-    <div id="ev-out"></div>`;
-  document.querySelectorAll('[data-pick]').forEach((tr) => {
-    tr.onclick = () => { APP.evalSid = tr.dataset.pick; viewEvaluate(); };
-  });
-  document.getElementById('ev-video').onclick = () => { APP.domain = 'video'; viewEvaluate(); };
-  document.getElementById('ev-audio').onclick = () => { APP.domain = 'audio'; viewEvaluate(); };
-  // 打开页面就把上一次算出来的逐项结果摆出来，不用为了看一眼再点一次"计算"
-  const stored = await api.results(sid, APP.domain).catch(() => null);
+  return `<div class="panel-h"><h2>就绪度</h2>
+      <span class="small muted"><b>${esc(cur.session_code || '')}</b> · ${APP.domain === 'audio' ? '音频域' : '视频域'} · ${esc(ready.scheme_version)}</span></div>
+    <div class="panel-b">
+      <div class="grid g2">
+        <div class="stat"><div class="k">可算</div><div class="v">${stat('ready') + stat('auto')}</div><div class="s">已齐备或可自动取数</div></div>
+        <div class="stat"><div class="k">待录入</div><div class="v">${stat('need_input')}</div><div class="s">缺子变量，需人工判定</div></div>
+        <div class="stat"><div class="k">需外部模型</div><div class="v">${stat('blocked')}</div><div class="s">如实标不适用，不编数值</div></div>
+        <div class="stat"><div class="k">参数集</div><div class="v">${ready.paramset_frozen ? '冻结' : '未冻结'}</div><div class="s">${esc(ready.paramset_version)}</div></div>
+      </div>
+      <div class="row mt">
+        <div class="chip ${APP.domain === 'video' ? 'on' : ''}" id="ev-video" style="cursor:pointer">视频域</div>
+        <div class="chip ${APP.domain === 'audio' ? 'on' : ''}" id="ev-audio" style="cursor:pointer">音频域</div>
+        <span class="spacer"></span>
+        <span class="tiny muted">点右侧任一状态可直达该指标的录入窗口</span>
+      </div>
+      <div class="mt">${ready.indicators.map((i) => `<div class="row" style="justify-content:space-between;border-bottom:1px solid var(--line-2);padding:5px 0">
+        <div><b>${esc(i.code)}</b> <span class="small">${esc(i.name)}</span></div>
+        <div>${gotoInd(i)}</div>
+      </div>`).join('')}</div>
+      <div class="row mt"><button class="primary" id="ev-run" title="预处理 → 转写（缺则自动上云 ASR）→ 判级 → 切段 → 逐项判定 → 算分，一次跑完；B3、C1 按规范不自动">一键跑完${APP.domain === 'video' ? '视频' : '音频'}域评价</button></div>
+    </div>`;
+}
+
+// 打开页面就把上一次算出来的逐项结果摆出来，但要说清它是**库里的旧结果**、什么时候算的，
+// 否则用户点完按钮看到同样的数字，会以为没重算。
+function evaluateOutHtml(stored, cur, sid) {
   const ev = ((stored && stored.evaluations) || []).find((x) => x.domain === APP.domain);
+  const when = ev && ev.updated_at ? String(ev.updated_at).slice(0, 16) : '';
   if (stored && stored.results && stored.results.length) {
-    document.getElementById('ev-out').innerHTML = evalBreakdown(sid, APP.domain, {
+    return evalBreakdown(sid, APP.domain, {
       coverage_c: ev ? ev.coverage_c : null, total_w: ev ? ev.total_w : null,
       grade: ev ? ev.grade : null, grade_note: ev ? ev.conclusion : null, short_board: [],
-    }, stored.results, `上次计算的结果（${ev && ev.status ? ev.status : '草稿'}）· 重算会覆盖`);
-  } else {
-    document.getElementById('ev-out').innerHTML = `<div class="panel mt"><div class="panel-b small muted">
-      该场次${APP.domain === 'video' ? '视频' : '音频'}域还没算过：补齐标「待录入」的项后点上面的「计算」，
-      结果会在这里逐项列出每一项的实测值、折分与评价。</div></div>`;
+    }, stored.results, `${cur.session_code || ''} · 上次计算 ${when}（读自数据库；点上面的「一键跑完」会真的重跑一遍）`);
   }
-  document.getElementById('ev-run').onclick = async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
+  return `<div class="panel mt"><div class="panel-b small muted">
+    <b>${esc(cur.session_code || '')}</b> 的${APP.domain === 'video' ? '视频' : '音频'}域还没算过：
+    补齐标「待录入」的项后点上面的「一键跑完」，结果会在这里逐项列出每一项的实测值、折分与评价。</div></div>`;
+}
+
+// 事件只在骨架铺好时绑一次，用委托：局部更新把按钮换掉了也不用重绑。
+function bindEvaluate() {
+  const body = document.getElementById('ev-pick-body');
+  if (body && !body.dataset.bound) {
+    body.dataset.bound = '1';
+    body.onclick = (ev) => {
+      const tr = ev.target.closest('[data-pick]');
+      if (!tr) return;
+      evaluateGo(tr.dataset.pick);
+    };
+  }
+  const panel = document.getElementById('ev-ready');
+  if (panel && !panel.dataset.bound) {
+    panel.dataset.bound = '1';
+    panel.onclick = (ev) => {
+      const run = ev.target.closest('#ev-run');
+      if (run) { runEvaluateFlow(run); return; }
+      if (ev.target.closest('#ev-video')) { evaluateGo(APP.evalSid, 'video'); return; }
+      if (ev.target.closest('#ev-audio')) { evaluateGo(APP.evalSid, 'audio'); }
+    };
+  }
+}
+
+// 换场次 / 换域：先给即时反馈（高亮行、切域标、轻微变淡），数据回来再局部替换。
+function evaluateGo(id, d) {
+  const dom = d || APP.domain;
+  APP.domain = dom;
+  if (id) APP.evalSid = id;
+  document.querySelectorAll('[data-pick]').forEach((x) => x.classList.toggle('sel', x.dataset.pick === APP.evalSid));
+  const bv = document.getElementById('ev-video');
+  const ba = document.getElementById('ev-audio');
+  if (bv) bv.classList.toggle('on', dom === 'video');
+  if (ba) ba.classList.toggle('on', dom === 'audio');
+  // 只让"正在更新的两块"变淡，左侧列表保持清晰——整屏变灰会像闪了一下。
+  ['ev-ready', 'ev-out'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('is-loading');
+  });
+  const h = `#/evaluate?sid=${APP.evalSid}&d=${dom}`;
+  if (location.hash === h) {
+    viewEvaluate(null, new URLSearchParams({ sid: APP.evalSid, d: dom }));
+  } else {
+    location.hash = h;
+  }
+}
+
+async function viewEvaluate(params, q) {
+  // 场次列表 15 秒内复用：换域时列表根本没变，再去拉一次只是白等（它还会顺带重算所有场次状态）。
+  // 用户真正等的是 readiness + results 两条，那两条仍然并发发。
+  const stale = !APP.sessList || !APP.sessList.length || (Date.now() - (APP.sessAt || 0) > 15000);
+  if (stale) {
+    const l = await api.sessions('limit=50');
+    APP.sessList = l.rows;
+    APP.sessAt = Date.now();
+  }
+  const rowsAll = APP.sessList || [];
+  // 选中的场次进 URL（#/evaluate?sid=…&d=…）：后退能回上一场次、刷新不掉选择。
+  if (q && ['video', 'audio'].includes(q.get('d'))) APP.domain = q.get('d');
+  const want = (q && q.get('sid')) || APP.evalSid;
+  const sid = (want && rowsAll.some((r) => r.id === want)) ? want : (rowsAll[0] && rowsAll[0].id);
+  APP.evalSid = sid;
+  if (!sid) { $view().innerHTML = '<div class="empty">还没有场次</div>'; return; }
+  const cur = rowsAll.find((s) => s.id === sid) || {};
+  // 就绪度和上次结果互不依赖：并起来发，别串成一串等
+  const [ready, stored] = await Promise.all([
+    api.readiness(sid, APP.domain),
+    api.results(sid, APP.domain).catch(() => null),
+  ]);
+  // 骨架不在（首次进入 / 从别的页回来）才铺整页；否则只换三个容器
+  if (!document.getElementById('ev-pick-body')) {
+    $view().innerHTML = evaluateShell();
+  }
+  document.getElementById('ev-pick-body').innerHTML = evaluatePickRows(rowsAll, sid);
+  document.getElementById('ev-ready').innerHTML = evaluateReadyHtml(ready, cur);
+  document.getElementById('ev-out').innerHTML = evaluateOutHtml(stored, cur, sid);
+  bindEvaluate();
+  ['ev-ready', 'ev-out'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('is-loading');
+  });
+  $view().classList.remove('is-loading');
+}
+
+async function runEvaluateFlow(btn) {
+  const sid = APP.evalSid;
+  const dom = APP.domain;
+  const out = document.getElementById('ev-out');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '正在跑全流程…';
+  try {
+    await runAutoFlow(sid, dom, out, (r) =>
+      changesPanel(r) +
+      evalBreakdown(sid, dom, r.composite, r.results,
+        `本次重算 ${r.ran_at || ''} · ${r.elapsed_s || '—'} 秒 · 草稿待发布`));
+    // 左侧列表的「音 / 视」小标签也要跟上，否则重算完还挂着旧分
     try {
-      const r = await api.evaluate(sid, APP.domain);
-      document.getElementById('ev-out').innerHTML = evalBreakdown(sid, APP.domain, r.composite, r.results, '刚刚算完 · 草稿待发布');
-      toast('计算完成');
-      document.getElementById('ev-out').scrollIntoView({ block: 'start', behavior: 'smooth' });
-    } catch (err) {
-      document.getElementById('ev-out').innerHTML = `<div class="panel mt"><div class="panel-b">
-        <div class="axiom err">${esc(err.message)}</div></div></div>`;
-      toast(err.message, true);
-    } finally { btn.disabled = false; }
-  };
+      const st = await api.sessions('limit=50');
+      APP.sessList = st.rows;
+      APP.sessAt = Date.now();
+      const row = document.querySelector(`[data-pick="${sid}"]`);
+      const ss = st.rows.find((x) => x.id === sid);
+      if (row && ss) row.cells[3].innerHTML = evaluateChips(ss.evaluations);
+    } catch (e) { /* 只是列表标签，取不到不影响主流程 */ }
+    toast('已重算完成');
+    out.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  } catch (err) {
+    toast(err.message, true);
+    out.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  } finally { btn.disabled = false; btn.textContent = old; }
 }
 
 // ---------------- 本体 ----------------

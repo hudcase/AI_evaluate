@@ -808,13 +808,16 @@ def _send_ocr(t, tid):
     return t
 
 
-def send_task(tid):
+def send_task(tid, progress=None):
     """把 asr 任务真正送到 Paraformer，再把返回落成候选转写。
 
     三条边界：
       * 没配置 → 抛 CLOUD_NOT_CONFIGURED，状态不推进（不假装发过）；
       * 不是 asr 模块 → 抛 BAD_REQUEST，其余模块仍是登记态；
       * 失败 → 任务状态置「失败」并保留原因，不静默回退成「待上云」。
+
+    progress(ev) 是一键流程要的：切片转写要几分钟，调用方得能把「片 7/18 完成」
+    显示出来，否则界面上就是一个几分钟不动的转圈。
     """
     from services import cloud_asr
 
@@ -870,6 +873,11 @@ def send_task(tid):
         t.setdefault('log', []).append({'at': _now(), 'msg': ev.get('msg') or '',
                                         'level': ev.get('level') or 'info'})
         _save(t)
+        if progress:
+            try:
+                progress(ev)
+            except Exception:
+                pass
 
     try:
         res = cloud_asr.transcribe(path, hint=hint, asset_code=pick.get('code'),
